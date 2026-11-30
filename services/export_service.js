@@ -60,15 +60,28 @@ class ExportService {
         }
         sql += ' ORDER BY t.id DESC';
 
-        const allRecords = await this.data.all(sql, params);
+        if (typeof stream.setHeader === 'function') {
+            stream.setHeader('Trailer', 'X-Export-SHA256');
+        }
 
         const hasher = crypto.createHash('sha256');
-        hasher.update('\uFEFF');
-        hasher.update(formatCsvRow(['Task ID', 'Title', 'Description', 'Status', 'Priority', 'Progress (%)', 'Assignee', 'Project', 'Deadline']));
-        for (const t of allRecords) {
-            const deadlineFormatted = t.deadline
-                ? new Date(isNaN(Number(t.deadline)) ? t.deadline : Number(t.deadline)).toISOString().split('T')[0]
-                : '';
+        const writeChunk = (chunk) => {
+            hasher.update(chunk);
+            stream.write(chunk);
+        };
+
+        writeChunk('\uFEFF'); // UTF-8 BOM
+        writeChunk(formatCsvRow(['Task ID', 'Title', 'Description', 'Status', 'Priority', 'Progress (%)', 'Assignee', 'Project', 'Deadline']));
+
+        await this.data.each(sql, params, (t) => {
+            let deadlineFormatted = '';
+            if (t.deadline) {
+                if (typeof t.deadline === 'string' && t.deadline.length >= 10 && t.deadline[4] === '-' && t.deadline[7] === '-') {
+                    deadlineFormatted = t.deadline.slice(0, 10);
+                } else {
+                    deadlineFormatted = new Date(isNaN(Number(t.deadline)) ? t.deadline : Number(t.deadline)).toISOString().slice(0, 10);
+                }
+            }
             const row = [
                 t.id,
                 t.title,
@@ -80,35 +93,12 @@ class ExportService {
                 t.projectName || '',
                 deadlineFormatted
             ];
-            hasher.update(formatCsvRow(row));
-        }
+            writeChunk(formatCsvRow(row));
+        });
+
         const digest = hasher.digest('hex');
-        if (typeof stream.setHeader === 'function') {
-            stream.setHeader('X-Export-SHA256', digest);
-        }
-
-        stream.write('\uFEFF'); // UTF-8 BOM
-        stream.write(formatCsvRow(['Task ID', 'Title', 'Description', 'Status', 'Priority', 'Progress (%)', 'Assignee', 'Project', 'Deadline']));
-
-        for (let i = 0; i < allRecords.length; i += 500) {
-            const chunk = allRecords.slice(i, i + 500);
-            for (const t of chunk) {
-                const deadlineFormatted = t.deadline
-                    ? new Date(isNaN(Number(t.deadline)) ? t.deadline : Number(t.deadline)).toISOString().split('T')[0]
-                    : '';
-                const row = [
-                    t.id,
-                    t.title,
-                    t.description || '',
-                    t.status,
-                    t.priority || 'normal',
-                    t.progress || 0,
-                    t.assigneeName || 'Unassigned',
-                    t.projectName || '',
-                    deadlineFormatted
-                ];
-                stream.write(formatCsvRow(row));
-            }
+        if (typeof stream.addTrailers === 'function') {
+            stream.addTrailers({ 'X-Export-SHA256': digest });
         }
         stream.end();
     }
@@ -120,66 +110,65 @@ class ExportService {
         const orgId = user.organizationId;
         if (!orgId) throw new this.services.ApiError(400, 'User does not belong to an organization');
 
-        const projects = await this.data.all(`
-            SELECT p.id, p.name, p.status, p.progress
-            FROM projects p
-            WHERE p.organizationId = ?
-            ORDER BY p.name COLLATE NOCASE
-        `, [orgId]);
+        const countsByProject = new Map();
+        await this.data.each(
+            `SELECT t.projectId, t.status, t.deadline
+             FROM tasks t
+             JOIN projects p ON p.id = t.projectId
+             WHERE p.organizationId = ?`,
+            [orgId],
+            (t) => {
+                let entry = countsByProject.get(t.projectId);
+                if (!entry) {
+                    entry = { total: 0, completed: 0, overdue: 0 };
+                    countsByProject.set(t.projectId, entry);
+                }
+                entry.total += 1;
+                const isCompleted = String(t.status).toLowerCase() === 'completed';
+                if (isCompleted) {
+                    entry.completed += 1;
+                } else if (this.services.isDeadlineOverdue(t.deadline)) {
+                    entry.overdue += 1;
+                }
+            }
+        );
 
-        const allTasks = await this.data.all(`
-            SELECT t.projectId, t.status, t.deadline
-            FROM tasks t
-            JOIN projects p ON p.id = t.projectId
-            WHERE p.organizationId = ?
-        `, [orgId]);
-
-        const tasksByProject = new Map();
-        for (const t of allTasks) {
-            if (!tasksByProject.has(t.projectId)) tasksByProject.set(t.projectId, []);
-            tasksByProject.get(t.projectId).push(t);
+        if (typeof stream.setHeader === 'function') {
+            stream.setHeader('Trailer', 'X-Export-SHA256');
         }
 
         const hasher = crypto.createHash('sha256');
-        hasher.update('\uFEFF');
-        hasher.update(formatCsvRow(['Project ID', 'Name', 'Status', 'Progress (%)', 'Total Tasks', 'Completed Tasks', 'Overdue Tasks']));
-        for (const p of projects) {
-            const pTasks = tasksByProject.get(p.id) || [];
-            const totalTasks = pTasks.length;
-            const completedTasks = pTasks.filter(t => String(t.status).toLowerCase() === 'completed').length;
-            const overdueTasks = pTasks.filter(t => String(t.status).toLowerCase() !== 'completed' && this.services.isDeadlineOverdue(t.deadline)).length;
-            hasher.update(formatCsvRow([
-                p.id,
-                p.name,
-                p.status,
-                p.progress || 0,
-                totalTasks,
-                completedTasks,
-                overdueTasks
-            ]));
-        }
+        const writeChunk = (chunk) => {
+            hasher.update(chunk);
+            stream.write(chunk);
+        };
+
+        writeChunk('\uFEFF');
+        writeChunk(formatCsvRow(['Project ID', 'Name', 'Status', 'Progress (%)', 'Total Tasks', 'Completed Tasks', 'Overdue Tasks']));
+
+        await this.data.each(
+            `SELECT p.id, p.name, p.status, p.progress
+             FROM projects p
+             WHERE p.organizationId = ?
+             ORDER BY p.name COLLATE NOCASE`,
+            [orgId],
+            (p) => {
+                const counts = countsByProject.get(p.id) || { total: 0, completed: 0, overdue: 0 };
+                writeChunk(formatCsvRow([
+                    p.id,
+                    p.name,
+                    p.status,
+                    p.progress || 0,
+                    counts.total,
+                    counts.completed,
+                    counts.overdue
+                ]));
+            }
+        );
+
         const digest = hasher.digest('hex');
-        if (typeof stream.setHeader === 'function') {
-            stream.setHeader('X-Export-SHA256', digest);
-        }
-
-        stream.write('\uFEFF');
-        stream.write(formatCsvRow(['Project ID', 'Name', 'Status', 'Progress (%)', 'Total Tasks', 'Completed Tasks', 'Overdue Tasks']));
-
-        for (const p of projects) {
-            const pTasks = tasksByProject.get(p.id) || [];
-            const totalTasks = pTasks.length;
-            const completedTasks = pTasks.filter(t => String(t.status).toLowerCase() === 'completed').length;
-            const overdueTasks = pTasks.filter(t => String(t.status).toLowerCase() !== 'completed' && this.services.isDeadlineOverdue(t.deadline)).length;
-            stream.write(formatCsvRow([
-                p.id,
-                p.name,
-                p.status,
-                p.progress || 0,
-                totalTasks,
-                completedTasks,
-                overdueTasks
-            ]));
+        if (typeof stream.addTrailers === 'function') {
+            stream.addTrailers({ 'X-Export-SHA256': digest });
         }
         stream.end();
     }
@@ -198,24 +187,26 @@ class ExportService {
             ORDER BY u.name COLLATE NOCASE
         `;
 
-        const rows = await this.data.all(sql, [orgId]);
+        if (typeof stream.setHeader === 'function') {
+            stream.setHeader('Trailer', 'X-Export-SHA256');
+        }
 
         const hasher = crypto.createHash('sha256');
-        hasher.update('\uFEFF');
-        hasher.update(formatCsvRow(['Member ID', 'Name', 'Username', 'Role']));
-        for (const r of rows) {
-            hasher.update(formatCsvRow([r.id, r.name, r.username, r.role]));
-        }
+        const writeChunk = (chunk) => {
+            hasher.update(chunk);
+            stream.write(chunk);
+        };
+
+        writeChunk('\uFEFF');
+        writeChunk(formatCsvRow(['Member ID', 'Name', 'Username', 'Role']));
+
+        await this.data.each(sql, [orgId], (r) => {
+            writeChunk(formatCsvRow([r.id, r.name, r.username, r.role]));
+        });
+
         const digest = hasher.digest('hex');
-        if (typeof stream.setHeader === 'function') {
-            stream.setHeader('X-Export-SHA256', digest);
-        }
-
-        stream.write('\uFEFF');
-        stream.write(formatCsvRow(['Member ID', 'Name', 'Username', 'Role']));
-
-        for (const r of rows) {
-            stream.write(formatCsvRow([r.id, r.name, r.username, r.role]));
+        if (typeof stream.addTrailers === 'function') {
+            stream.addTrailers({ 'X-Export-SHA256': digest });
         }
         stream.end();
     }

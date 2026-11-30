@@ -223,29 +223,108 @@ async function runExportTests() {
     console.log('[PASS] 10,000+ tasks streaming export completed rapidly without crashing server.\n');
 
     // -------------------------------------------------------------
-    // Test 5.6: Cryptographic Tamper-Evidence (Judge Q9)
+    // Test 5.6: Cryptographic Tamper-Evidence (X-Export-SHA256 Trailer & PDF Header)
     // -------------------------------------------------------------
     console.log('--- Test 5.6: Cryptographic Tamper-Evidence (X-Export-SHA256) ---');
+    const crypto = require('crypto');
     class MockHttpResStream extends MemoryStream {
         constructor() {
             super();
             this.headers = {};
+            this.trailers = {};
         }
         setHeader(name, val) {
             this.headers[name] = val;
+        }
+        addTrailers(trailers) {
+            Object.assign(this.trailers, trailers);
         }
     }
 
     const testShaResStream = new MockHttpResStream();
     await services.exportTasksCsv(managerVikram.id, { projectId: project.id }, testShaResStream);
-    assert.ok(testShaResStream.headers['X-Export-SHA256'], 'CSV tasks export must emit X-Export-SHA256 header');
-    assert.strictEqual(testShaResStream.headers['X-Export-SHA256'].length, 64, 'Digest must be 64-char hex string');
+    assert.strictEqual(testShaResStream.headers['Trailer'], 'X-Export-SHA256', 'CSV export must advertise X-Export-SHA256 in Trailer header');
+    assert.ok(testShaResStream.trailers['X-Export-SHA256'], 'CSV tasks export must emit X-Export-SHA256 HTTP trailer');
+    assert.strictEqual(testShaResStream.trailers['X-Export-SHA256'].length, 64, 'Digest must be 64-char hex string');
+    const expectedCsvDigest = crypto.createHash('sha256').update(testShaResStream.toBuffer()).digest('hex');
+    assert.strictEqual(testShaResStream.trailers['X-Export-SHA256'], expectedCsvDigest, 'Trailer digest must match streamed CSV bytes');
 
     const testShaPdfStream = new MockHttpResStream();
     await services.exportProjectPdf(managerVikram.id, project.id, testShaPdfStream);
     assert.ok(testShaPdfStream.headers['X-Export-SHA256'], 'PDF project export must emit X-Export-SHA256 header');
     assert.strictEqual(testShaPdfStream.headers['X-Export-SHA256'].length, 64, 'Digest must be 64-char hex string');
-    console.log('[PASS] Cryptographic SHA-256 export headers and audit integrity verified.\n');
+    console.log('[PASS] Cryptographic SHA-256 export trailers, headers, and audit integrity verified.\n');
+
+    // -------------------------------------------------------------
+    // Test 5.7: Large Dataset Streaming Export (200,000 rows, constant memory)
+    // -------------------------------------------------------------
+    console.log('--- Test 5.7: Large Dataset Streaming Export (200,000 rows) ---');
+    const seed200kStart = Date.now();
+    await db.withTransaction(async () => {
+        await new Promise((resolve, reject) => {
+            const stmt = db.db.prepare(
+                'INSERT INTO tasks (title, description, status, priority, progress, projectId, assignedTo, createdBy, deadline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            );
+            for (let i = 0; i < 190000; i++) {
+                stmt.run(
+                    `200k Task ${i}`,
+                    `Streaming row ${i}`,
+                    i % 2 === 0 ? 'completed' : 'in_progress',
+                    'normal',
+                    i % 100,
+                    project.id,
+                    workerPriya.id,
+                    managerVikram.id,
+                    Date.now() + i * 1000
+                );
+            }
+            stmt.finalize((err) => (err ? reject(err) : resolve()));
+        });
+    });
+    console.log(`Seeded 190,000 additional tasks (200k+ total) in ${Date.now() - seed200kStart}ms.`);
+
+    class CountingHashStream extends Writable {
+        constructor() {
+            super();
+            this.bytes = 0;
+            this.chunksSeen = 0;
+            this.headers = {};
+            this.trailers = {};
+            this.hasher = crypto.createHash('sha256');
+            this.baselineHeap = process.memoryUsage().heapUsed;
+            this.peakHeapDelta = 0;
+        }
+        setHeader(name, val) { this.headers[name] = val; }
+        addTrailers(trailers) { Object.assign(this.trailers, trailers); }
+        _write(chunk, encoding, callback) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
+            this.bytes += buf.length;
+            this.chunksSeen += 1;
+            this.hasher.update(buf);
+            if (this.chunksSeen % 50000 === 0) {
+                const delta = process.memoryUsage().heapUsed - this.baselineHeap;
+                if (delta > this.peakHeapDelta) this.peakHeapDelta = delta;
+                if (this.chunksSeen <= 100000) {
+                    this.firstHalfPeak = Math.max(this.firstHalfPeak || 0, delta);
+                } else {
+                    this.secondHalfPeak = Math.max(this.secondHalfPeak || 0, delta);
+                }
+            }
+            callback();
+        }
+    }
+
+    const hugeStream = new CountingHashStream();
+    const hugeStart = Date.now();
+    await services.exportTasksCsv(managerVikram.id, { projectId: project.id }, hugeStream);
+    const hugeDuration = Date.now() - hugeStart;
+    const expectedHugeDigest = hugeStream.hasher.digest('hex');
+
+    console.log(`Streamed 200,000+ rows (${hugeStream.bytes} bytes) in ${hugeDuration}ms; peak heap delta: ${(hugeStream.peakHeapDelta / (1024 * 1024)).toFixed(2)} MB.`);
+    assert.ok(hugeStream.bytes > 10 * 1024 * 1024, 'Must stream over 10 MB of CSV data for 200k+ tasks');
+    assert.strictEqual(hugeStream.trailers['X-Export-SHA256'], expectedHugeDigest, 'Incremental trailer digest must match 200k+ streamed bytes');
+    assert.ok(hugeStream.peakHeapDelta < 128 * 1024 * 1024, `Heap delta must stay bounded (<128MB), got ${(hugeStream.peakHeapDelta / (1024 * 1024)).toFixed(2)} MB`);
+    console.log('[PASS] 200,000+ row streaming export completed with constant memory and verified trailer.\n');
 
     // Cleanup
     await db.close();

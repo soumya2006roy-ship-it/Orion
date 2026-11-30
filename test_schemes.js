@@ -64,19 +64,43 @@ async function run() {
     assert.strictEqual(baseEval.unknownCriteria.length, 2, 'Must include 2 unknown/unverifiable criteria');
     assert.strictEqual(baseEval.unknownCriteria[0].status, 'unknown');
 
-    // High progress, matching drone sector, with tasks: score should be 100 (35 + 35 + 15 + 15)
-    const droneProject = { id: 2, name: 'Autonomous Drone Surveillance Payload', progress: 45, status: 'In Progress' };
-    const droneEval = services.calculateSchemeMatch(droneProject, pliScheme, 5, { name: 'Aerospace Systems', type: 'Space & Aerospace' });
-    assert.strictEqual(droneEval.matchScore, 100, 'Matching drone project should score 100');
+    // High progress, matching structured org attributes (NIC 3030, Small MSME, DIPP12345), with tasks: score should be 100 (35 + 35 + 15 + 15)
+    const droneProject = { id: 2, name: 'Project Alpha', progress: 45, status: 'In Progress' };
+    const droneEval = services.calculateSchemeMatch(droneProject, pliScheme, 5, {
+        name: 'Aerospace Systems',
+        type: 'Space & Aerospace',
+        nicCode: '3030',
+        msmeClass: 'Small',
+        dpiitNumber: 'DIPP12345'
+    });
+    assert.strictEqual(droneEval.matchScore, 100, 'Matching structured org attributes should score 100 regardless of free-text title');
     assert.ok(droneEval.matchReason.includes('Progress Milestone Threshold'));
     assert.ok(droneEval.matchReason.includes('Sector & Organizational Synergy'));
 
-    // Test PROD-01: Casual/recreational project must fail sector synergy and score <= 65%
-    const picnicProject = { id: 3, name: 'Drone photo of company picnic', progress: 50, status: 'In Progress' };
-    const picnicEval = services.calculateSchemeMatch(picnicProject, pliScheme, 5, { name: 'Acme Media', type: 'Advertising' });
-    assert.ok(picnicEval.matchScore <= 65, `Casual picnic project must score <= 65% (actual: ${picnicEval.matchScore})`);
-    assert.strictEqual(picnicEval.rules.find(r => r.rule === 'sector_alignment').matched, false, 'Sector alignment must fail for casual activities');
-    console.log('[PASS] Rule-based matcher accurately evaluates rules, weights, and unknown criteria.');
+    // Non-matching NIC code MUST fail sector_alignment even if free-text title says "Drone"
+    const titleSpoofProject = { id: 3, name: 'Autonomous Drone Surveillance Setup', progress: 50, status: 'In Progress' };
+    const wrongNicEval = services.calculateSchemeMatch(titleSpoofProject, pliScheme, 5, {
+        name: 'Acme Software',
+        type: 'IT',
+        nicCode: '6201',
+        msmeClass: 'Small',
+        dpiitNumber: 'DIPP99999'
+    });
+    assert.ok(wrongNicEval.matchScore <= 65, `Wrong NIC code must score <= 65% (actual: ${wrongNicEval.matchScore})`);
+    assert.strictEqual(wrongNicEval.rules.find(r => r.rule === 'sector_alignment').matched, false, 'Sector alignment must fail when NIC code does not match');
+
+    // Non-matching MSME class on MSME-restricted scheme
+    const zedScheme = schemes.find(s => s.allowedMsmeClasses && !s.allowedMsmeClasses.toLowerCase().includes('large'));
+    if (zedScheme) {
+        const largeOrgEval = services.calculateSchemeMatch(
+            { id: 4, name: 'Factory Upgrade', progress: 50, status: 'In Progress' },
+            zedScheme,
+            3,
+            { name: 'Big Corp', nicCode: '2811', msmeClass: 'Large' }
+        );
+        assert.strictEqual(largeOrgEval.rules.find(r => r.rule === 'sector_alignment').matched, false, 'Large enterprise must not match MSME-only scheme');
+    }
+    console.log('[PASS] Structured org matcher accurately evaluates NIC, MSME class, and DPIIT attributes.');
 
     // -------------------------------------------------------------
     // Test 3: Setup Organizations, Projects, and Users for Authz Tests
@@ -272,6 +296,57 @@ async function run() {
     assert.strictEqual(updateIngestResult.success, true);
     assert.strictEqual(updateIngestResult.ingested[0].action, 'updated');
     console.log('[PASS] Scheme feed ingestion validated with insertions and idempotent updates.');
+
+    // -------------------------------------------------------------
+    // Test 8: Structured Organization Attributes Validation & Migration
+    // -------------------------------------------------------------
+    console.log('\n--- Test 8: Structured Org Attributes Validation & Migration ---');
+    // Verify migration 009 backfilled targetNicCodes and allowedMsmeClasses on seeded schemes
+    assert.ok(pliScheme.targetNicCodes.includes('3030'), 'Seeded Aerospace/Drones scheme must have targetNicCodes backfilled');
+    assert.ok(pliScheme.allowedMsmeClasses.includes('Small'), 'Seeded scheme must have allowedMsmeClasses backfilled');
+
+    // Make mgrAId an org admin for orgAId to test updateOrganizationAttributes
+    await data.run("INSERT OR REPLACE INTO organization_memberships (userId, organizationId, role, createdAt) VALUES (?, ?, 'admin', ?)", [mgrAId, orgAId, Date.now()]);
+
+    // Invalid attributes must be rejected with 400
+    await assert.rejects(
+        () => services.updateOrganizationAttributes(mgrAId, orgAId, { msmeClass: 'MegaCorp', nicCode: '3030' }),
+        /Invalid MSME class/
+    );
+    await assert.rejects(
+        () => services.updateOrganizationAttributes(mgrAId, orgAId, { msmeClass: 'Small', nicCode: 'ABC' }),
+        /Invalid NIC code/
+    );
+    await assert.rejects(
+        () => services.updateOrganizationAttributes(mgrAId, orgAId, { msmeClass: 'Small', nicCode: '3030', dpiitNumber: 'BAD-123' }),
+        /Invalid DPIIT number/
+    );
+    // Worker cannot update org attributes (403)
+    await assert.rejects(
+        () => services.updateOrganizationAttributes(wkrAId, orgAId, { msmeClass: 'Small', nicCode: '3030' }),
+        /Organization administrator access required/
+    );
+
+    // Valid update persists and enables matching on getSchemesForProject
+    const updatedAttrs = await services.updateOrganizationAttributes(mgrAId, orgAId, {
+        msmeClass: 'small',
+        nicCode: '3030',
+        dpiitNumber: 'dipp54321'
+    });
+    assert.strictEqual(updatedAttrs.msmeClass, 'Small');
+    assert.strictEqual(updatedAttrs.nicCode, '3030');
+    assert.strictEqual(updatedAttrs.dpiitNumber, 'DIPP54321');
+
+    const postAttrSchemes = await services.getSchemesForProject(mgrAId, projAId);
+    const postPli = postAttrSchemes.find(s => s.id === pliScheme.id);
+    assert.strictEqual(postPli.rules.find(r => r.rule === 'sector_alignment').matched, true, 'Matching NIC + MSME class must pass sector_alignment');
+
+    // Non-matching NIC code update flips sector_alignment to false
+    await services.updateOrganizationAttributes(mgrAId, orgAId, { msmeClass: 'Small', nicCode: '6201' });
+    const mismatchSchemes = await services.getSchemesForProject(mgrAId, projAId);
+    const mismatchPli = mismatchSchemes.find(s => s.id === pliScheme.id);
+    assert.strictEqual(mismatchPli.rules.find(r => r.rule === 'sector_alignment').matched, false, 'Non-matching NIC code must fail sector_alignment');
+    console.log('[PASS] Structured org attributes validation, authorization, and scheme matching verified.');
 
     await data.close();
     try { fs.rmSync(testDbPath, { force: true }); } catch (_e) {}

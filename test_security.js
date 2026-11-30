@@ -305,6 +305,28 @@ async function run() {
     assert.strictEqual(unaffiliatedDash.updates.length, 0, 'Unaffiliated user must see 0 updates in getDashboard');
     assert.strictEqual(unaffiliatedDash.myTasks.length, 0, 'Unaffiliated user must see 0 myTasks in getDashboard');
 
+    // --- Regression Test: Worker Dashboard Must Not Leak Other Organizations ---
+    const otherOrgManager = await secServices.registerUser({
+        username: 'other_org_mgr@test.org',
+        password: 'Password123!',
+        name: 'Other Org Manager',
+        role: 'manager'
+    });
+    await secServices.addInstitution({
+        name: 'Confidential Defense Agency',
+        type: 'Defense',
+        contact: 'classified-contact@other.gov',
+        creatorId: otherOrgManager.id
+    });
+    const workerDash = await secServices.getDashboard(secWorker.id);
+    assert.strictEqual(workerDash.availableInstitutions, undefined, 'getDashboard must not expose availableInstitutions to workers');
+    const serializedWorkerDash = JSON.stringify(workerDash);
+    assert.ok(!serializedWorkerDash.includes('Confidential Defense Agency'), 'Worker dashboard must not contain other org name');
+    assert.ok(!serializedWorkerDash.includes('classified-contact@other.gov'), 'Worker dashboard must not contain other org email');
+    const serializedUnaffiliatedDash = JSON.stringify(await secServices.getDashboard(unaffiliatedUser.id));
+    assert.ok(!serializedUnaffiliatedDash.includes('Confidential Defense Agency'), 'Unaffiliated worker dashboard must not contain other org name');
+    assert.ok(!serializedUnaffiliatedDash.includes('classified-contact@other.gov'), 'Unaffiliated worker dashboard must not contain other org email');
+
     // --- Regression Test: SEC-02 CORS Preflight Methods ---
     const serverJsContent = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
     assert.ok(serverJsContent.includes("'Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS'"), 'server.js must allow PATCH and DELETE in CORS preflight');
@@ -329,6 +351,97 @@ async function run() {
     assert.strictEqual(secServices.sessionCache.size(), 0, 'Session cache must be evicted immediately on destroySession');
     const uid3 = await secServices.getUserIdByToken(cacheUserToken);
     assert.strictEqual(uid3, null, 'Revoked session must return null');
+
+    // --- Regression Test: Rate Limiter IP Fallback & X-Forwarded-For Validation ---
+    const express = require('express');
+    const { registerApiRoutes } = require('./backend_routes');
+    const rlApp = express();
+    rlApp.use(express.json());
+    const rlRoutes = {};
+    const mockRlApp = {
+        get: (k) => rlApp.get(k),
+        use() {},
+        post(p, ...h) { rlRoutes[`POST ${p}`] = h; },
+        put() {}, patch() {}, delete() {}
+    };
+    // Capture login route middleware from registerApiRoutes
+    const rlMockRouterApp = new Proxy(rlApp, {
+        get(target, prop) {
+            if (prop === 'listen' || prop === 'handle') return undefined;
+            return target[prop];
+        }
+    });
+    const capturedRoutes = {};
+    const captureTarget = {
+        use() {},
+        get(p, ...h) { capturedRoutes[`GET ${p}`] = h; },
+        post(p, ...h) { capturedRoutes[`POST ${p}`] = h; },
+        patch(p, ...h) { capturedRoutes[`PATCH ${p}`] = h; },
+        delete(p, ...h) { capturedRoutes[`DELETE ${p}`] = h; }
+    };
+    registerApiRoutes(captureTarget, secServices);
+    const loginMiddleware = capturedRoutes['POST /api/v1/login'][0];
+
+    const origWarn = console.warn;
+    const warnLogs = [];
+    console.warn = (...args) => warnLogs.push(args.join(' '));
+    try {
+        // Exhaust limit (12) for alice@rl.test with missing req.ip and missing remoteAddress
+        for (let i = 0; i < 12; i++) {
+            let nextCalled = false;
+            await loginMiddleware(
+                { app: { get: () => false }, headers: {}, socket: {}, body: { email: 'alice@rl.test' } },
+                { setHeader() {}, status() { return this; }, json() {} },
+                () => { nextCalled = true; }
+            );
+            assert.strictEqual(nextCalled, true);
+        }
+        // 13th attempt for alice@rl.test must be rate limited (429)
+        let aliceStatus = 200;
+        await loginMiddleware(
+            { app: { get: () => false }, headers: {}, socket: {}, body: { email: 'alice@rl.test' } },
+            { setHeader() {}, status(s) { aliceStatus = s; return this; }, json() {} },
+            () => {}
+        );
+        assert.strictEqual(aliceStatus, 429, 'alice@rl.test must be rate limited after 12 attempts');
+
+        // bob@rl.test with missing IP must NOT be locked out by alice@rl.test (no shared "unknown" bucket)
+        let bobAllowed = false;
+        await loginMiddleware(
+            { app: { get: () => false }, headers: {}, socket: {}, body: { email: 'bob@rl.test' } },
+            { setHeader() {}, status() { return this; }, json() {} },
+            () => { bobAllowed = true; }
+        );
+        assert.strictEqual(bobAllowed, true, 'bob@rl.test must not share an unknown bucket with alice@rl.test');
+        assert.ok(warnLogs.some((l) => l.includes('rate_limit_missing_client_ip') && l.includes('critical')), 'Missing client IP must log a critical config warning');
+
+        // X-Forwarded-For ignored when trust proxy is false
+        for (let i = 0; i < 12; i++) {
+            await loginMiddleware(
+                { app: { get: () => false }, headers: { 'x-forwarded-for': `198.51.100.${i + 1}` }, socket: { remoteAddress: '10.0.0.5' }, body: {} },
+                { setHeader() {}, status() { return this; }, json() {} },
+                () => {}
+            );
+        }
+        let xffUntrustedStatus = 200;
+        await loginMiddleware(
+            { app: { get: () => false }, headers: { 'x-forwarded-for': '198.51.100.99' }, socket: { remoteAddress: '10.0.0.5' }, body: {} },
+            { setHeader() {}, status(s) { xffUntrustedStatus = s; return this; }, json() {} },
+            () => {}
+        );
+        assert.strictEqual(xffUntrustedStatus, 429, 'X-Forwarded-For must be ignored when trust proxy is false');
+
+        // X-Forwarded-For honored when trust proxy is true and IP is valid
+        let xffTrustedAllowed = false;
+        await loginMiddleware(
+            { app: { get: () => true }, headers: { 'x-forwarded-for': '203.0.113.42' }, socket: { remoteAddress: '10.0.0.5' }, body: {} },
+            { setHeader() {}, status() { return this; }, json() {} },
+            () => { xffTrustedAllowed = true; }
+        );
+        assert.strictEqual(xffTrustedAllowed, true, 'Valid X-Forwarded-For must be honored when trust proxy is true');
+    } finally {
+        console.warn = origWarn;
+    }
 
     await secData.close();
 

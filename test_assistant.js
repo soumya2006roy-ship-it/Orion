@@ -255,6 +255,18 @@ async function runAssistantTests() {
     }
     console.log('[PASS] Local engine fallback properly attributed as local_rule_engine.\n');
 
+    // -------------------------------------------------------------
+    // Test 4.9: UI Offline Indicator for local_rule_engine Only
+    // -------------------------------------------------------------
+    console.log('--- Test 4.9: UI Offline Indicator Verification ---');
+    const indexHtml = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+    const mainJs = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
+    assert.ok(indexHtml.includes('id="ai-mode-indicator"'), 'index.html must include ai-mode-indicator element');
+    assert.ok(indexHtml.includes('Offline mode: local engine active'), 'index.html must include offline mode indicator text');
+    assert.ok(mainJs.includes("res?.mode === 'local_rule_engine'"), 'main.js must check mode === local_rule_engine');
+    assert.ok(!mainJs.includes('[Gemini AI]'), 'main.js must not show a mode badge when mode is gemini');
+    console.log('[PASS] UI offline indicator verified for local_rule_engine only.\n');
+
     // Cleanup test db
     await db.close();
     try {

@@ -437,7 +437,6 @@ export const Views = {
         let mainHTML = '';
 
         if (user.role === 'worker') {
-            const availableInstitutions = data.availableInstitutions || [];
             const currentOrg = data.currentOrganization || null;
 
             let orgHTML = '';

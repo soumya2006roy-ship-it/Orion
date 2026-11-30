@@ -405,7 +405,6 @@ class BackendServices {
                  ORDER BY t.id DESC LIMIT 50`,
                 [userId, orgId]
             ) : [];
-            response.availableInstitutions = await this.data.all("SELECT * FROM institutions WHERE verificationStatus = 'approved'");
             if (user.organizationId) {
                 const org = await this.data.get(
                     'SELECT id, name, type, contact FROM institutions WHERE id = ?',
@@ -2734,6 +2733,10 @@ class BackendServices {
 
     async updateSchemeReadiness(userId, projectId, schemeId, criterionKey, status, documentRef = '') {
         return this.schemesService.updateSchemeReadiness(userId, projectId, schemeId, criterionKey, status, documentRef);
+    }
+
+    async updateOrganizationAttributes(userId, orgId, attrs = {}) {
+        return this.schemesService.updateOrganizationAttributes(userId, orgId, attrs);
     }
 
     async ingestSchemesFromFeed(items) {

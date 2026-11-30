@@ -320,23 +320,20 @@ async function run() {
         console.log('PART 1 PASSED: All sequential addInstitution challenges verified.');
 
         // ====================================================================
-        // PART 2: joinOrganization ADVERSARIAL CHALLENGES
+        // PART 2: redeemOrganizationInvite ADVERSARIAL CHALLENGES
         // ====================================================================
-        console.log('\n--- PART 2: joinOrganization Empirical Challenges ---');
+        console.log('\n--- PART 2: redeemOrganizationInvite Empirical Challenges ---');
 
         const workerM1 = await createUser(services, 'workerM1@adversary.test');
         const workerM2 = await createUser(services, 'workerM2@adversary.test');
         const workerM3 = await createUser(services, 'workerM3@adversary.test');
         const workerM4 = await createUser(services, 'workerM4@adversary.test');
 
-        // 2.1 Duplicate membership prevention (409 rejection)
-        console.log('[2.1] Duplicate membership prevention (reject with 409)');
+        // 2.1 Duplicate membership prevention (409 rejection) & SEC-01 institutionId rejection (400)
+        console.log('[2.1] Duplicate membership prevention (409) & institutionId rejection (400)');
 
-        // First, workerM1 joins Acme Corporation via institutionId
-        const join1 = await services.joinOrganization({
-            userId: workerM1.id,
-            institutionId: baselineInst.id
-        });
+        const baseInvite = await services.createOrganizationInvite(creatorA.id, { maxUses: 10, expiresInDays: 7 });
+        const join1 = await services.redeemOrganizationInvite(workerM1.id, baseInvite.code);
         assert.ok(join1 && join1.success);
         assert.strictEqual(join1.organization.id, baselineInst.id);
 
@@ -346,101 +343,49 @@ async function run() {
         const memberRowM1 = await data.get('SELECT role FROM organization_memberships WHERE userId = ? AND organizationId = ?', [workerM1.id, baselineInst.id]);
         assert.strictEqual(memberRowM1.role, 'member');
 
-        // Challenge 2.1a: Attempt to join same institution again via institutionId -> 409
+        // Challenge 2.1a: Self-join via institutionId MUST be rejected (400)
         await expectError(
-            () => services.joinOrganization({ userId: workerM1.id, institutionId: baselineInst.id }),
-            409,
-            'already a member'
+            () => services.joinOrganization({ userId: workerM2.id, institutionId: baselineInst.id }),
+            400,
+            'invitation code is required'
         );
 
-        // Challenge 2.1b: Attempt to join a different institution via institutionId -> 409
-        await expectError(
-            () => services.joinOrganization({ userId: workerM1.id, institutionId: instNoCreator.id }),
-            409,
-            'already a member'
-        );
-
-        // Challenge 2.1c: Attempt to join via invite code when already in an org -> 409
+        // Challenge 2.1b: Attempt to redeem invite for same org when already a member -> 409
         const testInvite = await services.createOrganizationInvite(creatorA.id, { maxUses: 5, expiresInDays: 7 });
         await expectError(
-            () => services.joinOrganization({ userId: workerM1.id, code: testInvite.code }),
-            409
+            () => services.redeemOrganizationInvite(workerM1.id, testInvite.code),
+            409,
+            'already belong'
         );
 
-        // Challenge 2.1d: User has organizationId = null in users table, but has row in organization_memberships -> 409
+        // Challenge 2.1c: User has organizationId = null in users table, but has row in organization_memberships -> 409
         const workerGhost = await createUser(services, 'ghost@adversary.test');
         await data.run("INSERT INTO organization_memberships (userId, organizationId, role, createdAt) VALUES (?, ?, 'member', ?)", [workerGhost.id, baselineInst.id, Date.now()]);
-        // Note: ghost user.organizationId is still null in users table!
         const ghostUser = await data.get('SELECT organizationId FROM users WHERE id = ?', [workerGhost.id]);
         assert.strictEqual(ghostUser.organizationId, null);
 
         await expectError(
-            () => services.joinOrganization({ userId: workerGhost.id, institutionId: instNoCreator.id }),
+            () => services.redeemOrganizationInvite(workerGhost.id, testInvite.code),
             409,
-            'already a member'
+            'already belong'
         );
 
-        // Challenge 2.1e: Creator user (manager/admin) attempts to join another org -> 409
+        // Challenge 2.1d: Creator user (manager/admin) attempts to redeem invite -> 409
         await expectError(
-            () => services.joinOrganization({ userId: creatorA.id, institutionId: instNoCreator.id }),
+            () => services.redeemOrganizationInvite(creatorA.id, testInvite.code),
             409,
-            'already a member'
+            'already belong'
         );
 
-        // 2.2 Joining unapproved or non-existent institutions (404 rejection)
-        console.log('[2.2] Joining unapproved or non-existent institutions (reject with 404)');
-
-        // Non-existent ID (large integer)
-        await expectError(
-            () => services.joinOrganization({ userId: workerM2.id, institutionId: 999999 }),
-            404,
-            'not found or not approved'
-        );
-
-        // Non-existent ID (0)
-        await expectError(
-            () => services.joinOrganization({ userId: workerM2.id, institutionId: 0 }),
-            404,
-            'not found or not approved'
-        );
-
-        // Negative ID
-        await expectError(
-            () => services.joinOrganization({ userId: workerM2.id, institutionId: -10 }),
-            404,
-            'not found or not approved'
-        );
-
-        // Non-numeric string ID
-        await expectError(
-            () => services.joinOrganization({ userId: workerM2.id, institutionId: 'not-an-id' }),
-            404,
-            'not found or not approved'
-        );
-
-        // Unapproved institution: 'unverified'
-        const unverified = await data.run("INSERT INTO institutions (name, type, verificationStatus) VALUES ('Unverified Inc', 'Tech', 'unverified')");
-        await expectError(
-            () => services.joinOrganization({ userId: workerM2.id, institutionId: unverified.lastID }),
-            404,
-            'not found or not approved'
-        );
-
-        // Unapproved institution: 'pending_verification'
-        const pending = await data.run("INSERT INTO institutions (name, type, verificationStatus) VALUES ('Pending Org', 'Tech', 'pending_verification')");
-        await expectError(
-            () => services.joinOrganization({ userId: workerM2.id, institutionId: pending.lastID }),
-            404,
-            'not found or not approved'
-        );
-
-        // Unapproved institution: 'rejected'
-        const rejectedOrg = await data.run("INSERT INTO institutions (name, type, verificationStatus) VALUES ('Rejected LLC', 'Tech', 'rejected')");
-        await expectError(
-            () => services.joinOrganization({ userId: workerM2.id, institutionId: rejectedOrg.lastID }),
-            404,
-            'not found or not approved'
-        );
+        // 2.2 Unapproved or non-existent institutions via institutionId (400 rejection)
+        console.log('[2.2] Rejecting direct institutionId joins (400)');
+        for (const badId of [999999, 0, -10, 'not-an-id']) {
+            await expectError(
+                () => services.joinOrganization({ userId: workerM2.id, institutionId: badId }),
+                400,
+                'invitation code is required'
+            );
+        }
 
         // 2.3 Joining with invalid, expired, or revoked invite codes (400 rejection)
         console.log('[2.3] Joining with invalid, expired, revoked, or exhausted invite codes (reject with 400)');
@@ -515,14 +460,14 @@ async function run() {
             'not currently verified'
         );
 
-        // 2.4 Missing both code and institutionId (400 rejection)
-        console.log('[2.4] Missing both code and institutionId (reject with 400)');
+        // 2.4 Missing invite code (400 rejection)
+        console.log('[2.4] Missing invite code (reject with 400)');
 
-        await expectError(() => services.joinOrganization({ userId: workerM3.id }), 400, 'either institutionid or invite code');
-        await expectError(() => services.joinOrganization({ userId: workerM3.id, code: null, institutionId: null }), 400, 'either institutionid or invite code');
-        await expectError(() => services.joinOrganization({ userId: workerM3.id, code: undefined, institutionId: undefined }), 400, 'either institutionid or invite code');
-        await expectError(() => services.joinOrganization({ userId: workerM3.id, code: '', institutionId: '' }), 400, 'either institutionid or invite code');
-        await expectError(() => services.joinOrganization({ userId: workerM3.id, code: '   ', institutionId: '   ' }), 400, 'either institutionid or invite code');
+        await expectError(() => services.joinOrganization({ userId: workerM3.id }), 400, 'invitation code is required');
+        await expectError(() => services.joinOrganization({ userId: workerM3.id, code: null, institutionId: null }), 400, 'invitation code is required');
+        await expectError(() => services.joinOrganization({ userId: workerM3.id, code: undefined, institutionId: undefined }), 400, 'invitation code is required');
+        await expectError(() => services.joinOrganization({ userId: workerM3.id, code: '', institutionId: '' }), 400, 'invitation code is required');
+        await expectError(() => services.joinOrganization({ userId: workerM3.id, code: '   ', institutionId: '   ' }), 400, 'invitation code is required');
 
         // 2.5 Non-existent user ID (404 rejection) or missing user ID (400 rejection)
         console.log('[2.5] Non-existent user ID (404) and missing user ID (400)');
@@ -533,23 +478,17 @@ async function run() {
         await expectError(() => services.joinOrganization({ userId: '', institutionId: baselineInst.id }), 400, 'user id is required');
         await expectError(() => services.joinOrganization({ userId: 0, institutionId: baselineInst.id }), 400, 'user id is required');
 
-        // Non-existent userId
-        await expectError(
-            () => services.joinOrganization({ userId: 999999, institutionId: baselineInst.id }),
-            404,
-            'user not found'
-        );
-
+        // Non-existent userId with valid invite code -> 404
         const validInviteForNonExistent = await services.createOrganizationInvite(creatorA.id, { maxUses: 2, expiresInDays: 1 });
         await expectError(
-            () => services.joinOrganization({ userId: 999999, code: validInviteForNonExistent.code }),
+            () => services.redeemOrganizationInvite(999999, validInviteForNonExistent.code),
             404,
             'user not found'
         );
 
-        // 2.6 Successful Join Verification for workerM3
-        console.log('[2.6] Successful Join Verification');
-        const join3 = await services.joinOrganization({ userId: workerM3.id, institutionId: baselineInst.id });
+        // 2.6 Successful Join Verification for workerM3 via redeemOrganizationInvite
+        console.log('[2.6] Successful Join Verification via redeemOrganizationInvite');
+        const join3 = await services.redeemOrganizationInvite(workerM3.id, validInviteForNonExistent.code);
         assert.ok(join3 && join3.success);
         assert.strictEqual(join3.organization.id, baselineInst.id);
 
@@ -561,24 +500,21 @@ async function run() {
         const updatesM3 = await data.all('SELECT * FROM updates WHERE organizationId = ?', [baselineInst.id]);
         assert.ok(updatesM3.some(u => u.text.includes('Joined Acme Corporation')), 'Join update must be recorded');
 
-        // 2.7 Concurrent joinOrganization race condition test (TOCTOU)
-        console.log('[2.7] Concurrent joinOrganization race condition test (TOCTOU)');
-        const workerRace = await createUser(services, 'race@adversary.test');
-        const orgAlt = await services.addInstitution({ name: 'Alternative Corp', type: 'Defense' });
+        // 2.7 Concurrent single-use invite redemption race condition test (never double-redeemed)
+        console.log('[2.7] Concurrent single-use invite redemption race condition test');
+        const workerRaceA = await createUser(services, 'raceA@adversary.test');
+        const workerRaceB = await createUser(services, 'raceB@adversary.test');
+        const raceInvite = await services.createOrganizationInvite(creatorA.id, { maxUses: 1, expiresInDays: 1 });
         const raceResults = await Promise.allSettled([
-            services.joinOrganization({ userId: workerRace.id, institutionId: baselineInst.id }),
-            services.joinOrganization({ userId: workerRace.id, institutionId: orgAlt.id })
+            services.redeemOrganizationInvite(workerRaceA.id, raceInvite.code),
+            services.redeemOrganizationInvite(workerRaceB.id, raceInvite.code)
         ]);
         const raceFulfilled = raceResults.filter(r => r.status === 'fulfilled');
         const raceRejected = raceResults.filter(r => r.status === 'rejected');
-        console.log(`  -> Concurrent joinOrganization results: ${raceFulfilled.length} fulfilled, ${raceRejected.length} rejected`);
-        const membershipsForRace = await data.all('SELECT * FROM organization_memberships WHERE userId = ?', [workerRace.id]);
-        console.log(`  -> Memberships in DB for workerRace: ${membershipsForRace.length}`);
-        if (membershipsForRace.length > 1) {
-            console.warn('  [VULNERABILITY DETECTED]: joinOrganization allows dual organization membership under concurrent requests (TOCTOU).');
-        }
+        assert.strictEqual(raceFulfilled.length, 1, 'Single-use invite must succeed exactly once under concurrency');
+        assert.strictEqual(raceRejected.length, 1, 'Second concurrent redemption must be rejected');
 
-        console.log('PART 2 PASSED: All sequential joinOrganization challenges verified.');
+        console.log('PART 2 PASSED: All sequential & concurrent redeemOrganizationInvite challenges verified.');
 
         // ====================================================================
         // PART 3: HTTP ROUTE LEVEL AUTHORIZATION & VALIDATION CHALLENGES
@@ -611,81 +547,59 @@ async function run() {
             return res;
         }
 
-        // Test 3.1: POST /api/institutions role check
-        console.log('[3.1] POST /api/institutions role authorization');
+        // Test 3.1: POST /api/institutions returns 410 Gone
+        console.log('[3.1] POST /api/institutions returns 410 Gone');
         const instRouteHandlers = routes['POST /api/institutions'];
         assert.ok(instRouteHandlers && instRouteHandlers.length > 0, 'POST /api/institutions route must be registered');
-        // The main handler is the last handler in the chain
         const instHandler = instRouteHandlers[instRouteHandlers.length - 1];
 
-        // Worker tries to register an institution -> 403 Forbidden
-        const reqWorker = {
-            user: { id: workerM4.id, role: 'worker' },
-            body: { name: 'Unauthorized Org', type: 'Tech' }
-        };
-        const resWorker = createMockRes();
-        await instHandler(reqWorker, resWorker);
-        assert.strictEqual(resWorker.statusCode, 403, 'Workers must be forbidden from creating institutions');
-        assert.ok(resWorker.body.error.includes('Only managers or executives'));
-
-        // Manager registers an institution -> 200 OK
         const reqManager = {
             user: { id: workerM4.id, role: 'manager', name: 'Manager Bob' },
             body: { name: 'Manager Registered Org', type: 'Government Agency', contact: 'manager@gov.test' }
         };
         const resManager = createMockRes();
         await instHandler(reqManager, resManager);
-        assert.strictEqual(resManager.statusCode, 201, 'Managers must be allowed to register institutions');
-        assert.strictEqual(resManager.body.name, 'Manager Registered Org');
-        assert.strictEqual(resManager.body.verificationStatus, 'approved');
+        assert.strictEqual(resManager.statusCode, 410, 'Deprecated POST /api/institutions must return 410 Gone');
 
-        // Duplicate registration via route handler -> 409 Conflict
-        const reqDuplicate = {
-            user: { id: creatorB.id, role: 'exec' },
-            body: { name: '  manager registered org  ', type: 'Any' }
-        };
-        const resDuplicate = createMockRes();
-        await instHandler(reqDuplicate, resDuplicate);
-        assert.strictEqual(resDuplicate.statusCode, 409, 'Duplicate via route handler must return 409');
-        assert.ok(resDuplicate.body.error.includes('already exists'));
-
-        // Invalid input via route handler -> 400 Bad Request
-        const reqInvalid = {
-            user: { id: creatorB.id, role: 'exec' },
-            body: { name: '', type: 'Any' }
-        };
-        const resInvalid = createMockRes();
-        await instHandler(reqInvalid, resInvalid);
-        assert.strictEqual(resInvalid.statusCode, 400, 'Invalid name via route handler must return 400');
-
-        // Test 3.2: POST /api/users/:id/organization authorization
-        console.log('[3.2] POST /api/users/:id/organization user matching & joining');
+        // Test 3.2: POST /api/users/:id/organization user matching & invite code joining
+        console.log('[3.2] POST /api/users/:id/organization user matching & invite code joining');
         const userOrgRouteHandlers = routes['POST /api/users/:id/organization'];
         assert.ok(userOrgRouteHandlers && userOrgRouteHandlers.length > 0, 'POST /api/users/:id/organization route must be registered');
         const userOrgHandler = userOrgRouteHandlers[userOrgRouteHandlers.length - 1];
 
         const unassignedWorker = await createUser(services, 'unassigned@adversary.test');
+        const routeInvite = await services.createOrganizationInvite(creatorA.id, { maxUses: 2, expiresInDays: 1 });
 
         // User A tries to join organization on behalf of User B -> 403 Forbidden
         const reqImpersonate = {
             user: { id: 9999, role: 'worker' },
             params: { id: String(unassignedWorker.id) },
-            body: { institutionId: baselineInst.id }
+            body: { code: routeInvite.code }
         };
         const resImpersonate = createMockRes();
         await userOrgHandler(reqImpersonate, resImpersonate);
         assert.strictEqual(resImpersonate.statusCode, 403, 'Users cannot join organizations for other users');
         assert.ok(resImpersonate.body.error.includes('Cannot join organization for another user'));
 
-        // User joins their own organization -> 200 OK
-        const reqJoinSelf = {
+        // User tries to join via institutionId -> 400 Bad Request
+        const reqSelfInstId = {
             user: { id: unassignedWorker.id, role: 'worker', name: 'Unassigned Worker' },
             params: { id: String(unassignedWorker.id) },
             body: { institutionId: baselineInst.id }
         };
+        const resSelfInstId = createMockRes();
+        await userOrgHandler(reqSelfInstId, resSelfInstId);
+        assert.strictEqual(resSelfInstId.statusCode, 400, 'Joining via institutionId must return 400');
+
+        // User joins their own organization via invite code -> 200 OK
+        const reqJoinSelf = {
+            user: { id: unassignedWorker.id, role: 'worker', name: 'Unassigned Worker' },
+            params: { id: String(unassignedWorker.id) },
+            body: { code: routeInvite.code }
+        };
         const resJoinSelf = createMockRes();
         await userOrgHandler(reqJoinSelf, resJoinSelf);
-        assert.strictEqual(resJoinSelf.statusCode, 200, 'User can join organization for themselves');
+        assert.strictEqual(resJoinSelf.statusCode, 200, 'User can join organization for themselves via invite code');
         assert.strictEqual(resJoinSelf.body.success, true);
         assert.strictEqual(resJoinSelf.body.organization.id, baselineInst.id);
 
@@ -693,7 +607,7 @@ async function run() {
         const reqDuplicateJoin = {
             user: { id: unassignedWorker.id, role: 'worker', name: 'Unassigned Worker' },
             params: { id: String(unassignedWorker.id) },
-            body: { institutionId: baselineInst.id }
+            body: { code: routeInvite.code }
         };
         const resDuplicateJoin = createMockRes();
         await userOrgHandler(reqDuplicateJoin, resDuplicateJoin);

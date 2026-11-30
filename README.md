@@ -1,6 +1,21 @@
 # ORION Government Productivity Tool
 
-ORION is a role-based project and task management dashboard designed for government organizations, departments, autonomous bodies, and public sector undertakings. It is built with an Express + SQLite backend and a responsive, vanilla JavaScript single-page frontend.
+> Role-based project and task management for government teams, with organization-scoped workflows, verified progress reporting, and government scheme matching.
+
+**Demo:** [Open ORION locally](http://localhost:3000) after following the Quickstart below. This repository does not have a hosted demo.
+
+![ORION government productivity suite artwork](hero.png)
+
+## Tech Stack
+
+| Layer | Technology |
+| --- | --- |
+| Frontend | Vanilla JavaScript single-page app, HTML, CSS, and locally served Three.js assets |
+| Backend | Node.js and Express |
+| Database | SQLite with sequential SQL migrations and WAL mode |
+| Exports | Streaming CSV and PDFKit reports |
+| Optional AI | Google Gemini API, with a local rule-based fallback |
+| Deployment | Docker image and Docker Compose |
 
 ---
 
@@ -59,17 +74,30 @@ orion/
 - Windows PowerShell or POSIX shell
 
 ### Setup
+Windows PowerShell:
 ```powershell
 # 1. Install dependencies
-npm install
+npm ci
 
 # 2. Configure environment
 Copy-Item .env.example .env
 
-# 3. Launch the development server
+# 3. (Optional) Add local demo accounts and sample project data
+node seed_demo.js
+
+# 4. Launch the development server
 npm start
 ```
-The application will be accessible at `http://localhost:3000`.
+
+macOS / Linux:
+```sh
+npm ci
+cp .env.example .env
+node seed_demo.js # optional: adds demo accounts and sample project data
+npm start
+```
+
+The application will be available at [http://localhost:3000](http://localhost:3000). The Gemini API key is optional; without one, the assistant uses its local fallback.
 
 ---
 
@@ -95,17 +123,15 @@ ORION loads `.env` automatically during local development. In production (`NODE_
 
 ## Demo Accounts & Judge Evaluation Path
 
-To facilitate testing and auditing without manual registration:
-1. Ensure `ENABLE_DEMO_ACCOUNTS=true` in your `.env` (default in development).
-2. Start the server and navigate to `http://localhost:3000/#/login`.
-3. Quick-login cards will appear below the login form:
-   - **Executive / Platform Admin**: `admin@orion.gov.in`
-   - **Department Manager**: `manager@isro.gov.in`
-   - **Technical Worker**: `worker@isro.gov.in`
-4. In production environments where `ENABLE_DEMO_ACCOUNTS=false`, demo cards are hidden and demo seeding is bypassed. To bootstrap the initial platform administrator in production:
-   ```powershell
-   npm run bootstrap-admin
-   ```
+Run `node seed_demo.js` in development to create the sample organization, project, and accounts. The login page shows quick-login cards when demo accounts are enabled.
+
+| Role | Email | Password |
+| --- | --- | --- |
+| Platform admin | `admin@orion.demo` | `Admin@1234` |
+| Manager | `manager@orion.demo` | `Manager@1234` |
+| Worker | `worker@orion.demo` | `Worker@1234` |
+
+Demo accounts are enabled by default in development and disabled by default in production. For a production setup, configure the required production environment variables and use `npm run bootstrap-admin` to create the initial platform administrator.
 
 ---
 

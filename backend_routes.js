@@ -1,7 +1,8 @@
 const express = require('express');
 const { ApiError } = require('./backend_services');
 const crypto = require('crypto');
-const { logError } = require('./logger');
+const net = require('net');
+const { log, logError } = require('./logger');
 
 const SESSION_COOKIE = 'orion_session';
 const CSRF_COOKIE = 'orion_csrf';
@@ -81,7 +82,34 @@ function registerApiRoutes(app, services) {
         try {
             // Do not trust forwarded headers unless an explicit proxy deployment is configured on the app.
             const trustProxy = req.app ? Boolean(req.app.get('trust proxy')) : false;
-            const source = (trustProxy ? req.ip : null) || req.socket?.remoteAddress || 'unknown';
+            let source = '';
+            if (trustProxy) {
+                const rawXff = String(req.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+                if (rawXff && net.isIP(rawXff)) {
+                    source = rawXff;
+                } else if (req.ip && net.isIP(req.ip)) {
+                    source = req.ip;
+                }
+            }
+            if (!source) {
+                source = req.socket?.remoteAddress || req.ip || '';
+            }
+            if (!source) {
+                log('warn', 'rate_limit_missing_client_ip', {
+                    severity: 'critical',
+                    limiter: name,
+                    trustProxy,
+                    message: 'Neither req.ip nor req.socket.remoteAddress resolved; falling back to submitted account or user key.'
+                });
+                const account = String(req.body?.email || req.body?.username || '').trim().toLowerCase();
+                if (account) {
+                    source = `account:${account}`;
+                } else if (req.user?.id) {
+                    source = `user:${req.user.id}`;
+                } else {
+                    source = `anon:${crypto.randomBytes(16).toString('hex')}`;
+                }
+            }
             const key = crypto.createHash('sha256').update(`${name}:${source}`).digest('hex');
             const result = await services.consumeRateLimit(key, limit, windowMs);
             if (!result.allowed) {
@@ -345,18 +373,10 @@ function registerApiRoutes(app, services) {
         }
     });
 
-    register('post', '/institutions', authenticate, async (req, res) => {
-        try {
-            res.setHeader('X-Deprecated', 'POST /institutions is deprecated. Use POST /organizations/applications for verified onboarding.');
-            if (req.user.role !== 'manager' && req.user.role !== 'exec') {
-                res.status(403).json({ error: 'Access denied: Only managers or executives can register institutions' });
-                return;
-            }
-            const result = await services.addInstitution({ ...(req.body || {}), creatorId: req.user.id });
-            res.status(201).json(result);
-        } catch (error) {
-            handleError(res, error);
-        }
+    register('post', '/institutions', authenticate, (_req, res) => {
+        res.status(410).json({
+            error: 'Endpoint deprecated. All organizations must be submitted via POST /api/v1/organizations/applications.'
+        });
     });
 
     register('post', '/organizations/applications', authenticate, rateLimit('organization-application', 3, 60 * 60 * 1000), async (req, res) => {
@@ -406,6 +426,11 @@ function registerApiRoutes(app, services) {
 
     register('post', '/organizations/redeem-invite', authenticate, rateLimit('invite-redemption', 8, 15 * 60 * 1000), async (req, res) => {
         try { res.json(await services.redeemOrganizationInvite(req.user.id, req.body && req.body.code)); }
+        catch (error) { handleError(res, error); }
+    });
+
+    register('patch', '/organizations/:id/attributes', authenticate, async (req, res) => {
+        try { res.json(await services.updateOrganizationAttributes(req.user.id, req.params.id, req.body || {})); }
         catch (error) { handleError(res, error); }
     });
 

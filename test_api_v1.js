@@ -159,14 +159,31 @@ async function run() {
         assert.ok(taskRes.body.id, 'Task ID must be returned');
         assert.strictEqual(taskRes.body.success, true);
 
-        // 8. Institution creation returns 201 Created
+        // 8. Deprecated POST /api/v1/institutions returns 410 Gone; organizations use /api/v1/organizations/applications
         const instRes = await request(server, 'POST', '/api/v1/institutions', authHeaders, {
             name: `V1 Research Institute ${suffix}`,
             type: 'Research',
             contact: 'contact@v1.test'
         });
-        assert.strictEqual(instRes.statusCode, 201, 'POST /api/v1/institutions must return 201 Created');
-        assert.strictEqual(instRes.body.name, `V1 Research Institute ${suffix}`);
+        assert.strictEqual(instRes.statusCode, 410, 'POST /api/v1/institutions must return 410 Gone');
+
+        const applicantRes = await request(server, 'POST', '/api/v1/register', commonHeaders, {
+            username: `applicant_${suffix}@v1.test`,
+            password: 'Password123!',
+            name: 'V1 Applicant'
+        });
+        assert.strictEqual(applicantRes.statusCode, 201);
+        const applicantSession = applicantRes.headers['set-cookie'].find(c => c.startsWith('orion_session=')).split(';')[0];
+        const appRes = await request(server, 'POST', '/api/v1/organizations/applications', {
+            ...commonHeaders,
+            'cookie': `${csrfCookie}; ${applicantSession}`
+        }, {
+            legalName: `V1 Research Institute ${suffix}`,
+            type: 'Research',
+            officialEmail: `contact-${suffix}@v1.test`,
+            contactName: 'V1 Contact'
+        });
+        assert.strictEqual(appRes.statusCode, 201, 'POST /api/v1/organizations/applications must return 201 Created');
 
         // 9. Report submission returns 201 Created
         const workerHeaders = {

@@ -2086,9 +2086,19 @@ function setupAiAssistant() {
             if (typing && typing.parentNode) {
                 typing.remove();
             }
-            const modeBadge = res?.mode === 'gemini' 
-                ? '<span class="ai-badge ai-badge-gemini" style="display:inline-block; margin-left:6px; font-size:10px; font-weight:600; padding:1px 6px; border-radius:4px; background:rgba(99,102,241,0.15); color:var(--primary, #6366f1); border:1px solid rgba(99,102,241,0.3)">[Gemini AI]</span>'
-                : '<span class="ai-badge ai-badge-local" style="display:inline-block; margin-left:6px; font-size:10px; font-weight:600; padding:1px 6px; border-radius:4px; background:rgba(16,185,129,0.15); color:var(--success, #10b981); border:1px solid rgba(16,185,129,0.3)">[Local Rule Engine]</span>';
+            const modeIndicator = document.getElementById('ai-mode-indicator');
+            const isLocalMode = res?.mode === 'local_rule_engine';
+            if (modeIndicator) {
+                if (isLocalMode) {
+                    modeIndicator.textContent = 'Offline mode: local engine active';
+                    modeIndicator.style.display = 'block';
+                } else {
+                    modeIndicator.style.display = 'none';
+                }
+            }
+            const modeBadge = isLocalMode
+                ? '<span class="ai-badge ai-badge-local" style="display:inline-block; margin-left:6px; font-size:10px; font-weight:600; padding:1px 6px; border-radius:4px; background:rgba(245,158,11,0.15); color:#f59e0b; border:1px solid rgba(245,158,11,0.3)">[Offline mode: local engine active]</span>'
+                : '';
 
             if (!messageRow && res && res.text) {
                 messageRow = document.createElement('div');
@@ -2096,7 +2106,7 @@ function setupAiAssistant() {
                 feed.appendChild(messageRow);
             }
             if (messageRow) {
-                messageRow.innerHTML = formatMessageText(res.text || streamedText) + ' ' + modeBadge;
+                messageRow.innerHTML = formatMessageText(res.text || streamedText) + (modeBadge ? ' ' + modeBadge : '');
                 feed.scrollTop = feed.scrollHeight;
                 saveHistory();
             }

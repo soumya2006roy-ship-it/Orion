@@ -95,6 +95,39 @@ class BackendData {
         });
     }
 
+    each(sql, params = [], onRow) {
+        return new Promise((resolve, reject) => {
+            let callbackError = null;
+            this.db.each(
+                sql,
+                params,
+                (err, row) => {
+                    if (callbackError) return;
+                    if (err) {
+                        callbackError = err;
+                        return;
+                    }
+                    try {
+                        onRow(row);
+                    } catch (syncErr) {
+                        callbackError = syncErr;
+                    }
+                },
+                (completeErr, count) => {
+                    if (callbackError) {
+                        reject(callbackError);
+                        return;
+                    }
+                    if (completeErr) {
+                        reject(completeErr);
+                        return;
+                    }
+                    resolve(count);
+                }
+            );
+        });
+    }
+
     async createSession(tokenHash, userId, expiresAt) {
         await this.run('INSERT INTO sessions (tokenHash,userId,createdAt,expiresAt) VALUES (?,?,?,?)', [tokenHash, userId, Date.now(), expiresAt]);
     }

@@ -40,55 +40,69 @@ async function run() {
     let failures = [];
 
     // =========================================================================
-    // 1. Concurrency: Concurrent join attempts by same user to two institutions
+    // 1. Concurrency: Invite redemption races (single-use & multi-org)
     // =========================================================================
-    console.log('\n--- Challenge 1: Concurrency - Concurrent Join Attempts by Same User ---');
+    console.log('\n--- Challenge 1: Concurrency - Invite Redemption Races ---');
     try {
-        const joinWorker = await createUser(services, 'concurrent_joiner@test.org');
+        const mgrA = await createUser(services, 'mgrA_conc@test.org', 'manager');
         const instA = await services.addInstitution({
             name: 'Alpha Concurrency Corp',
             type: 'Research',
-            contact: 'alpha@test.org'
+            contact: 'alpha@test.org',
+            creatorId: mgrA.id
         });
+        const mgrB = await createUser(services, 'mgrB_conc@test.org', 'manager');
         const instB = await services.addInstitution({
             name: 'Beta Concurrency Corp',
             type: 'Defense',
-            contact: 'beta@test.org'
+            contact: 'beta@test.org',
+            creatorId: mgrB.id
         });
 
-        console.log(`Triggering concurrent joinOrganization for userId ${joinWorker.id} to Inst A (${instA.id}) and Inst B (${instB.id})...`);
-        const joinPromises = [
-            services.joinOrganization({ userId: joinWorker.id, institutionId: instA.id }),
-            services.joinOrganization({ userId: joinWorker.id, institutionId: instB.id })
-        ];
+        // 1a. Two workers race to redeem the same maxUses=1 invite code (must NEVER double-redeem)
+        const singleUseInvite = await services.createOrganizationInvite(mgrA.id, { maxUses: 1, expiresInDays: 7 });
+        const racer1 = await createUser(services, 'racer1@test.org');
+        const racer2 = await createUser(services, 'racer2@test.org');
 
-        const joinResults = await Promise.allSettled(joinPromises);
-        console.log('Join Results:');
-        joinResults.forEach((res, i) => {
-            if (res.status === 'fulfilled') {
-                console.log(`  Call ${i + 1} SUCCESS:`, res.value);
-            } else {
-                console.log(`  Call ${i + 1} REJECTED:`, res.reason ? `${res.reason.status}: ${res.reason.message}` : res.reason);
-            }
-        });
+        const raceResults = await Promise.allSettled([
+            services.redeemOrganizationInvite(racer1.id, singleUseInvite.code),
+            services.redeemOrganizationInvite(racer2.id, singleUseInvite.code)
+        ]);
+        const raceSuccesses = raceResults.filter(r => r.status === 'fulfilled');
+        const raceRejected = raceResults.filter(r => r.status === 'rejected' && r.reason instanceof ApiError && r.reason.status === 400);
+        const inviteRow = await data.get('SELECT usedCount, maxUses FROM organization_invites WHERE id = ?', [singleUseInvite.inviteId]);
+        const inviteMembers = await data.all("SELECT * FROM organization_memberships WHERE organizationId = ? AND role = 'member'", [instA.id]);
 
+        if (raceSuccesses.length === 1 && raceRejected.length === 1 && Number(inviteRow.usedCount) === 1 && inviteMembers.length === 1) {
+            console.log('  [PASS] 1a: Single-use invite redeemed exactly once under concurrency.');
+        } else {
+            const bugMsg = `DOUBLE REDEMPTION BUG: successes=${raceSuccesses.length}, rejected=${raceRejected.length}, usedCount=${inviteRow.usedCount}, members=${inviteMembers.length}`;
+            console.error(`  [FAIL] ${bugMsg}`);
+            failures.push({ challenge: '1a. Concurrent single-use invite redemption', details: bugMsg });
+        }
+
+        // 1b. Same worker races to redeem two different invites (Org A and Org B)
+        const joinWorker = await createUser(services, 'concurrent_joiner@test.org');
+        const invA = await services.createOrganizationInvite(mgrA.id, { maxUses: 5, expiresInDays: 7 });
+        const invB = await services.createOrganizationInvite(mgrB.id, { maxUses: 5, expiresInDays: 7 });
+
+        const joinResults = await Promise.allSettled([
+            services.redeemOrganizationInvite(joinWorker.id, invA.code),
+            services.redeemOrganizationInvite(joinWorker.id, invB.code)
+        ]);
         const successes = joinResults.filter(r => r.status === 'fulfilled');
         const conflicts = joinResults.filter(r => r.status === 'rejected' && r.reason instanceof ApiError && r.reason.status === 409);
 
-        // Check DB state for memberships
         const memberships = await data.all('SELECT * FROM organization_memberships WHERE userId = ?', [joinWorker.id]);
         const userRow = await data.get('SELECT id, organizationId FROM users WHERE id = ?', [joinWorker.id]);
-        console.log('DB State after concurrent joins:');
-        console.log('  user.organizationId:', userRow.organizationId);
-        console.log('  memberships count:', memberships.length, memberships);
 
-        if (successes.length === 1 && conflicts.length === 1 && memberships.length === 1) {
-            console.log('  [PASS] Exactly one succeeded and one failed with 409 conflict. Single membership preserved.');
+        if (successes.length === 1 && conflicts.length === 1 && memberships.length === 1 && userRow.organizationId) {
+            console.log('  [PASS] 1b: Exactly one invite succeeded and one failed with 409 conflict. Single membership preserved.');
         } else {
-            const bugMsg = `CONCURRENCY BUG: Concurrent join allowed ${successes.length} successes, ${conflicts.length} 409s, resulting in ${memberships.length} memberships!`;
+            const bugMsg = `CONCURRENCY BUG: Concurrent redeem allowed ${successes.length} successes, ${conflicts.length} 409s, resulting in ${memberships.length} memberships!`;
             console.error(`  [FAIL] ${bugMsg}`);
             failures.push({
-                challenge: '1. Concurrent joinOrganization race condition',
+                challenge: '1b. Concurrent redeemOrganizationInvite race condition',
                 details: bugMsg,
                 memberships,
                 userRow
@@ -96,7 +110,7 @@ async function run() {
         }
     } catch (err) {
         console.error('Unexpected error in Challenge 1:', err);
-        failures.push({ challenge: '1. Concurrent joinOrganization crashed', error: err.message });
+        failures.push({ challenge: '1. Concurrent invite redemption crashed', error: err.message });
     }
 
     // =========================================================================
@@ -169,10 +183,12 @@ async function run() {
         });
 
         const workerA = await createUser(services, 'workerA@orgA.test', 'worker');
-        await services.joinOrganization({ userId: workerA.id, institutionId: instA.id });
+        const orgAInvite = await services.createOrganizationInvite(managerA.id, { maxUses: 5, expiresInDays: 7 });
+        await services.redeemOrganizationInvite(workerA.id, orgAInvite.code);
 
         const workerB = await createUser(services, 'workerB@orgB.test', 'worker');
-        await services.joinOrganization({ userId: workerB.id, institutionId: instB.id });
+        const orgBInvite = await services.createOrganizationInvite(managerB.id, { maxUses: 5, expiresInDays: 7 });
+        await services.redeemOrganizationInvite(workerB.id, orgBInvite.code);
 
         // Create Project and Task in Org B
         const projB = await services.createProject({
@@ -237,10 +253,10 @@ async function run() {
             crossInviteCreateBlocked = true;
         }
 
-        // 3.5: Worker A attempts to join Org B when already in Org A -> must 409
+        // 3.5: Worker A attempts to redeem an Org B invite when already in Org A -> must 409
         let doubleJoinBlocked = false;
         try {
-            await services.joinOrganization({ userId: workerA.id, institutionId: instB.id });
+            await services.redeemOrganizationInvite(workerA.id, orgBInvite.code);
         } catch (err) {
             if (err instanceof ApiError && err.status === 409) {
                 doubleJoinBlocked = true;
@@ -291,7 +307,8 @@ async function run() {
 
         // Check join event logging
         const auditJoiner = await createUser(services, 'audit_joiner@test.org');
-        await services.joinOrganization({ userId: auditJoiner.id, institutionId: auditInst.id });
+        const auditInvite = await services.createOrganizationInvite(auditCreator.id, { maxUses: 2, expiresInDays: 7 });
+        await services.redeemOrganizationInvite(auditJoiner.id, auditInvite.code);
 
         const updatedInstUpdates = await data.all('SELECT * FROM updates WHERE organizationId = ?', [auditInst.id]);
         console.log(`Updated updates found for organizationId ${auditInst.id}:`, updatedInstUpdates);

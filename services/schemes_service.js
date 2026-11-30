@@ -95,10 +95,63 @@ const CRITERIA_DEFINITIONS = {
     }
 };
 
+const ALLOWED_MSME_CLASSES = ['Micro', 'Small', 'Medium', 'Large'];
+
 class SchemesService {
     constructor(data, services) {
         this.data = data;
         this.services = services;
+    }
+
+    validateOrgAttributes({ msmeClass = '', nicCode = '', dpiitNumber = '' } = {}) {
+        const rawMsme = String(msmeClass || '').trim();
+        let normalizedMsme = '';
+        if (rawMsme) {
+            const match = ALLOWED_MSME_CLASSES.find(c => c.toLowerCase() === rawMsme.toLowerCase());
+            if (!match) {
+                throw new this.services.ApiError(400, `Invalid MSME class. Must be one of: ${ALLOWED_MSME_CLASSES.join(', ')}.`);
+            }
+            normalizedMsme = match;
+        }
+
+        const normalizedNic = String(nicCode || '').trim();
+        if (normalizedNic && !/^\d{2,5}$/.test(normalizedNic)) {
+            throw new this.services.ApiError(400, 'Invalid NIC code. Must be a 2 to 5 digit numeric code (e.g., 3030).');
+        }
+
+        const rawDpiit = String(dpiitNumber || '').trim();
+        let normalizedDpiit = '';
+        if (rawDpiit) {
+            if (!/^DIPP\d{4,8}$/i.test(rawDpiit)) {
+                throw new this.services.ApiError(400, 'Invalid DPIIT number. Expected format DIPP followed by 4-8 digits (e.g., DIPP12345).');
+            }
+            normalizedDpiit = rawDpiit.toUpperCase();
+        }
+
+        return {
+            msmeClass: normalizedMsme,
+            nicCode: normalizedNic,
+            dpiitNumber: normalizedDpiit
+        };
+    }
+
+    async updateOrganizationAttributes(userId, orgId, attrs = {}) {
+        if (!userId) throw new this.services.ApiError(401, 'Unauthorized');
+        const targetOrgId = Number(orgId);
+        if (!targetOrgId) throw new this.services.ApiError(400, 'Organization ID is required');
+
+        const isOrgAdmin = await this.services.isOrganizationAdmin(userId, targetOrgId);
+        const isPlatformAdmin = this.services.isPlatformAdmin(userId);
+        if (!isOrgAdmin && !isPlatformAdmin) {
+            throw new this.services.ApiError(403, 'Organization administrator access required');
+        }
+
+        const validated = this.validateOrgAttributes(attrs);
+        await this.data.run(
+            'UPDATE institutions SET msmeClass = ?, nicCode = ?, dpiitNumber = ? WHERE id = ?',
+            [validated.msmeClass, validated.nicCode, validated.dpiitNumber, targetOrgId]
+        );
+        return { success: true, organizationId: targetOrgId, ...validated };
     }
 
     async ensureReadinessTable() {
@@ -152,63 +205,46 @@ class SchemesService {
             });
         }
 
-        // Rule 2: Sector & Mission Synergy (Weight: 35)
-        const projectText = `${project.name || ''} ${project.description || ''}`.toLowerCase();
-        const orgText = `${org?.name || ''} ${org?.type || ''} ${org?.sectorTags || ''}`.toLowerCase();
-        const schemeSector = (scheme.sector || '').toLowerCase();
-        const targetSectors = (scheme.targetSectors || '').toLowerCase();
+        // Rule 2: Structured Organizational & Sector Alignment (Weight: 35)
+        // Strictly evaluates structured org attributes (NIC code, MSME class, DPIIT number) rather than free-text regex.
+        const orgNic = String(org?.nicCode || '').trim();
+        const orgMsme = String(org?.msmeClass || '').trim();
+        const orgDpiit = String(org?.dpiitNumber || '').trim();
 
-        // Disqualify casual or recreational project context from authentic engineering subsidies
-        const casualRegex = /\b(picnic|party|vacation|celebration|wedding|retreat|social|outing|personal|holiday|anniversary|birthday|recreation|casual)\b/i;
-        const isCasual = casualRegex.test(projectText);
+        const targetNics = String(scheme.targetNicCodes || '')
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean);
+        const allowedMsme = String(scheme.allowedMsmeClasses || '')
+            .split(',')
+            .map(s => s.trim().toLowerCase())
+            .filter(Boolean);
+        const allowedEntities = String(scheme.allowedEntityTypes || '')
+            .split(',')
+            .map(s => s.trim().toLowerCase())
+            .filter(Boolean);
 
-        let sectorMatched = false;
+        const nicValid = /^\d{2,5}$/.test(orgNic);
+        const nicMatched = targetNics.includes('*')
+            ? nicValid
+            : (nicValid && targetNics.some(code => orgNic.startsWith(code) || code.startsWith(orgNic)));
+
+        const msmeMatched = allowedMsme.length === 0
+            ? true
+            : (Boolean(orgMsme) && allowedMsme.includes(orgMsme.toLowerCase()));
+
+        const requiresDpiitOnly = allowedEntities.length === 1 && allowedEntities[0] === 'startup';
+        const dpiitValid = !orgDpiit || /^DIPP\d{4,8}$/i.test(orgDpiit);
+        const dpiitMatched = dpiitValid && (!requiresDpiitOnly || Boolean(orgDpiit));
+
+        const sectorMatched = nicMatched && msmeMatched && dpiitMatched;
         let failReason = null;
-
-        if (isCasual) {
-            sectorMatched = false;
-            failReason = `Project title/description indicates casual or recreational context ('${project.name}'), failing authentic industrial/aerospace manufacturing eligibility.`;
-        } else {
-            if (schemeSector.includes('aerospace') || schemeSector.includes('drone') || targetSectors.includes('aerospace') || targetSectors.includes('drone')) {
-                const droneTechWords = /\b(uav|uas|drone|propulsion|avionics|aerospace|airframe|flight\s*controller|payload|gimbal|telemetry|unmanned|aeronautic|aviation|satellite|spacecraft|aerostructure|defence|defense)\b/i;
-                sectorMatched = droneTechWords.test(projectText) || droneTechWords.test(orgText) || orgText.includes('space') || orgText.includes('aero');
-            } else if (schemeSector.includes('defence') || schemeSector.includes('deeptech') || targetSectors.includes('defence') || targetSectors.includes('deeptech')) {
-                const defTechWords = /\b(defence|defense|deeptech|deep-tech|military|tactical|radar|ballistic|armour|armor|shield|security|cyber|autonomous|sensor|guidance|stealth)\b/i;
-                sectorMatched = defTechWords.test(projectText) || defTechWords.test(orgText);
-            } else if (schemeSector.includes('semiconductor') || schemeSector.includes('chip') || targetSectors.includes('semiconductor') || targetSectors.includes('vlsi')) {
-                const semiWords = /\b(semiconductor|chip|wafer|fab|atmp|osat|asic|soc|vlsi|fpga|eda|microelectronics|tapeout|silicon)\b/i;
-                sectorMatched = semiWords.test(projectText) || semiWords.test(orgText);
-            } else if (schemeSector.includes('telecom') || schemeSector.includes('networking') || targetSectors.includes('telecom') || targetSectors.includes('networking')) {
-                const telWords = /\b(telecom|telecommunication|network|5g|4g|ran|core|router|switch|optical|fiber|base\s*station|broadband|wireless)\b/i;
-                sectorMatched = telWords.test(projectText) || telWords.test(orgText);
-            } else if (schemeSector.includes('electric vehicle') || schemeSector.includes('clean mobility') || schemeSector.includes('ev') || targetSectors.includes('ev')) {
-                const evWords = /\b(ev|electric\s*vehicle|battery|cell|pack|bms|powertrain|charging|inverter|traction|motor|clean\s*mobility)\b/i;
-                sectorMatched = evWords.test(projectText) || evWords.test(orgText);
-            } else if (schemeSector.includes('biotech') || schemeSector.includes('health') || targetSectors.includes('biotech') || targetSectors.includes('medtech')) {
-                const bioWords = /\b(biotech|biological|genomic|medtech|pharmaceutical|molecular|diagnostics|assay|therapeutic|clinical|healthcare|biomedical)\b/i;
-                sectorMatched = bioWords.test(projectText) || bioWords.test(orgText);
-            } else if (schemeSector.includes('ai') || schemeSector.includes('language') || targetSectors.includes('ai') || targetSectors.includes('nlp')) {
-                const aiWords = /\b(ai|artificial\s*intelligence|machine\s*learning|nlp|speech|translation|corpus|asr|tts|llm|dataset|deep\s*learning|neural)\b/i;
-                sectorMatched = aiWords.test(projectText) || aiWords.test(orgText);
-            } else if (schemeSector.includes('it') || schemeSector.includes('digital') || schemeSector.includes('governance') || targetSectors.includes('it')) {
-                const itWords = /\b(data|digital|software|portal|govern|cloud|saas|api|platform|database|system|cyber|security|analytics|infra)\b/i;
-                sectorMatched = itWords.test(projectText) || itWords.test(orgText);
-            } else if (schemeSector.includes('msme') || schemeSector.includes('manufacturing') || schemeSector.includes('quality') || targetSectors.includes('manufacturing')) {
-                const mfgWords = /\b(manufactur|production|fabricat|assembly|precision|machining|tooling|zed|lean|quality|industrial|engineering)\b/i;
-                sectorMatched = mfgWords.test(projectText) || mfgWords.test(orgText);
-            } else if (schemeSector.includes('credit') || schemeSector.includes('capital')) {
-                sectorMatched = true;
-            } else if (schemeSector.includes('multi-sector') || schemeSector.includes('innovation') || schemeSector.includes('challenges') || schemeSector.includes('prototyping')) {
-                const innovWords = /\b(prototype|hardware|iot|sensor|robotics|device|tech|innovation|pilot|poc|r&d|research)\b/i;
-                sectorMatched = innovWords.test(projectText) || innovWords.test(orgText);
-            } else if (schemeSector.includes('logistics') || schemeSector.includes('infrastructure')) {
-                const logWords = /\b(logistic|freight|corridor|transport|cargo|warehouse|multimodal|gis|supply\s*chain|infrastructure)\b/i;
-                sectorMatched = logWords.test(projectText) || logWords.test(orgText);
-            } else {
-                const combined = `${schemeSector} ${targetSectors}`;
-                const tokens = combined.split(/[\s,&/]+/).filter(w => w.length > 3);
-                sectorMatched = tokens.some(t => projectText.includes(t) || orgText.includes(t));
-            }
+        if (!nicMatched) {
+            failReason = `Organization NIC code '${orgNic || 'unset'}' does not match scheme target NIC codes (${targetNics.join(', ') || 'none'}).`;
+        } else if (!msmeMatched) {
+            failReason = `Organization MSME class '${orgMsme || 'unset'}' is not eligible for this scheme (${scheme.allowedMsmeClasses}).`;
+        } else if (!dpiitMatched) {
+            failReason = `Organization DPIIT number '${orgDpiit || 'unset'}' does not satisfy Startup recognition requirement.`;
         }
 
         if (sectorMatched) {
@@ -218,7 +254,7 @@ class SchemesService {
                 name: 'Sector & Organizational Synergy',
                 weight: 35,
                 matched: true,
-                reason: `Project domain ('${project.name}') and organization ('${org?.name || 'Verified Org'}') demonstrate direct synergy with scheme sector '${scheme.sector}'.`
+                reason: `Organization ('${org?.name || 'Verified Org'}') matches via structured attributes (NIC: ${orgNic || 'N/A'}, MSME: ${orgMsme || 'N/A'}${orgDpiit ? `, DPIIT: ${orgDpiit}` : ''}).`
             });
         } else {
             rules.push({
@@ -226,7 +262,7 @@ class SchemesService {
                 name: 'Sector & Organizational Synergy',
                 weight: 35,
                 matched: false,
-                reason: failReason || `Project domain does not strongly align with scheme sector '${scheme.sector}'.`
+                reason: failReason
             });
         }
 
