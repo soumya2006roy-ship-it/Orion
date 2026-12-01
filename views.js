@@ -21,8 +21,175 @@ const authShowcase = () => `
     </aside>
 `;
 
+export function taskRenderSignature(task, workers = []) {
+    return JSON.stringify({
+        id: task.id,
+        title: task.title || '',
+        description: task.description || '',
+        projectId: task.projectId || '',
+        projectName: task.projectName || '',
+        status: task.status || '',
+        priority: task.priority || 'normal',
+        deadline: task.deadline || '',
+        progress: Number(task.progress) || 0,
+        assignedTo: task.assignedTo || null,
+        subtasks: (task.subtasks || []).map(s => ({
+            id: s.id,
+            title: s.title,
+            status: s.status,
+            submissionText: s.submissionText || ''
+        })),
+        workers: (workers || []).map(w => `${w.id}:${w.name || w.username || ''}`)
+    });
+}
+
+function createTaskGroupNode(html, doc) {
+    const documentRef = doc || (typeof document !== 'undefined' ? document : null);
+    if (!documentRef) return null;
+    const tpl = documentRef.createElement('template');
+    if ('content' in tpl && tpl.content) {
+        tpl.innerHTML = html.trim();
+        return tpl.content.firstElementChild;
+    }
+    const wrapper = documentRef.createElement('div');
+    wrapper.innerHTML = html.trim();
+    return wrapper.firstElementChild;
+}
+
+export function reconcileTaskList(container, tasks = [], workers = [], {
+    append = false,
+    emptyMessage = 'No tasks found matching your filter.',
+    doc = null
+} = {}) {
+    if (!container) return;
+    const documentRef = doc || container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const existingById = new Map();
+
+    for (const child of Array.from(container.children)) {
+        const taskId = child.dataset && child.dataset.taskId;
+        if (taskId) {
+            existingById.set(String(taskId), child);
+        } else {
+            child.remove();
+        }
+    }
+
+    if (!append) {
+        const targetIds = new Set(tasks.map(t => String(t.id)));
+        for (const [id, el] of existingById.entries()) {
+            if (!targetIds.has(id)) {
+                el.remove();
+                existingById.delete(id);
+            }
+        }
+    }
+
+    if (tasks.length === 0 && !append && existingById.size === 0) {
+        if (documentRef) {
+            const p = documentRef.createElement('p');
+            p.className = 'no-tasks-msg';
+            p.style.color = 'var(--text-muted)';
+            p.textContent = emptyMessage;
+            container.appendChild(p);
+        }
+        return;
+    }
+
+    for (let i = 0; i < tasks.length; i++) {
+        const task = tasks[i];
+        const key = String(task.id);
+        const sig = taskRenderSignature(task, workers);
+        let node = existingById.get(key);
+
+        if (node) {
+            if (!node.dataset || node.dataset.renderSig !== sig) {
+                const fresh = createTaskGroupNode(Views.renderTaskRow(task, workers), documentRef);
+                if (fresh) {
+                    const prevDetails = node.querySelector && node.querySelector('details.subtask-create');
+                    const wasOpen = Boolean(prevDetails && prevDetails.open);
+                    if (typeof node.replaceChildren === 'function') {
+                        node.replaceChildren(...Array.from(fresh.children));
+                    } else {
+                        node.innerHTML = fresh.innerHTML;
+                    }
+                    if (wasOpen) {
+                        const nextDetails = node.querySelector && node.querySelector('details.subtask-create');
+                        if (nextDetails) nextDetails.open = true;
+                    }
+                    if (node.dataset) node.dataset.renderSig = sig;
+                }
+            }
+        } else {
+            node = createTaskGroupNode(Views.renderTaskRow(task, workers), documentRef);
+            if (!node) continue;
+            if (node.dataset) node.dataset.renderSig = sig;
+            existingById.set(key, node);
+        }
+
+        if (append) {
+            if (node.parentNode !== container) {
+                container.appendChild(node);
+            }
+        } else {
+            const currentAtIndex = container.children[i] || null;
+            if (currentAtIndex !== node) {
+                container.insertBefore(node, currentAtIndex);
+            }
+        }
+    }
+}
+
+export function bindTasksContainerDelegation(tasksContainer, handlers = {}) {
+    if (!tasksContainer || (tasksContainer.dataset && tasksContainer.dataset.delegated === '1')) {
+        return false;
+    }
+    if (tasksContainer.dataset) {
+        tasksContainer.dataset.delegated = '1';
+    }
+
+    const handleTaskContainerEvent = (event) => {
+        const rawTarget = event.target;
+        const target = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : rawTarget;
+        if (!target || typeof target.closest !== 'function') return;
+
+        if (event.type === 'click') {
+            const editBtn = target.closest('.edit-task-btn');
+            if (editBtn && handlers.onEdit) {
+                handlers.onEdit(editBtn, event);
+                return;
+            }
+            const deleteBtn = target.closest('.delete-task-btn');
+            if (deleteBtn && handlers.onDelete) {
+                handlers.onDelete(deleteBtn, event);
+                return;
+            }
+            const reviewBtn = target.closest('.review-subtask-btn');
+            if (reviewBtn && handlers.onReviewSubtask) {
+                handlers.onReviewSubtask(reviewBtn, event);
+                return;
+            }
+        } else if (event.type === 'change') {
+            const reassignSelect = target.closest('.reassign-task-select');
+            if (reassignSelect && handlers.onReassign) {
+                handlers.onReassign(reassignSelect, event);
+            }
+        } else if (event.type === 'submit') {
+            const subtaskForm = target.closest('.create-subtask-form');
+            if (subtaskForm && handlers.onCreateSubtask) {
+                handlers.onCreateSubtask(subtaskForm, event);
+            }
+        }
+    };
+
+    tasksContainer.addEventListener('click', handleTaskContainerEvent);
+    tasksContainer.addEventListener('change', handleTaskContainerEvent);
+    tasksContainer.addEventListener('submit', handleTaskContainerEvent);
+    return true;
+}
+
 export const Views = {
     renderTaskRow: (task, workers = []) => `
+        <div class="task-item-group" data-task-id="${escapeHtml(task.id)}" data-render-sig="${escapeHtml(taskRenderSignature(task, workers))}">
         <div class="task-row-3d task-compact-row" data-task-id="${escapeHtml(task.id)}">
             <div>
                 <div class="task-row-title" style="font-weight: 600; color: var(--text-primary);">${escapeHtml(task.title)}</div>
@@ -59,6 +226,7 @@ export const Views = {
             <details class="subtask-create"><summary>Add subtask</summary><form class="create-subtask-form" data-task-id="${escapeHtml(task.id)}"><label>Title<input name="title" class="form-input" required maxlength="200"></label><label>Assign to<select name="assignedTo" class="form-input" required>${workers.map(w=>`<option value="${escapeHtml(w.id)}">${escapeHtml(w.name||w.username)}</option>`).join('')}</select></label><button class="btn btn-outline btn-sm" type="submit">Create</button></form></details>
         </div>
         ${(task.subtasks||[]).map(s=>`<div class="subtask-row"><div><strong>${escapeHtml(s.title)}</strong><span class="status-pill">${escapeHtml(s.status)}</span><p class="field-hint">${escapeHtml(s.submissionText||'Awaiting worker submission')}</p></div>${s.status==='submitted'?`<button class="btn btn-success btn-sm review-subtask-btn" data-subtask-id="${escapeHtml(s.id)}" data-action="approve">Approve</button><button class="btn btn-danger btn-sm review-subtask-btn" data-subtask-id="${escapeHtml(s.id)}" data-action="reject">Return</button>`:''}</div>`).join('')}
+        </div>
     `,
 
     landing: () => `

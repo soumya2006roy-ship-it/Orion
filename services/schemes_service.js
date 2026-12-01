@@ -155,6 +155,9 @@ class SchemesService {
     }
 
     async ensureReadinessTable() {
+        if (this.data && this.data.dialect === 'postgres') {
+            return;
+        }
         await this.data.run(`
             CREATE TABLE IF NOT EXISTS scheme_compliance_readiness (
                 projectId INTEGER NOT NULL,

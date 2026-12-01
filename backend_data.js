@@ -1,131 +1,57 @@
-const path = require('path');
-const sqlite3 = require('sqlite3').verbose();
+'use strict';
+
 const { logError } = require('./logger');
+const {
+    IDatabaseAdapter,
+    SqliteDatabaseAdapter,
+    PostgresDatabaseAdapter,
+    createDatabaseAdapter
+} = require('./db_adapter');
 
 class BackendData {
-    constructor() {
-        const dbPath = process.env.ORION_DB_PATH
-            ? path.resolve(process.env.ORION_DB_PATH)
-            : path.join(__dirname, 'orion.db');
-        this.db = new sqlite3.Database(dbPath);
-        this.db.configure('busyTimeout', 10000);
-        this._txQueue = Promise.resolve();
+    constructor(options = {}) {
+        this.adapter = options.adapter || createDatabaseAdapter(options);
+        if (this.adapter.db) {
+            this.db = this.adapter.db;
+        }
+        this._sessionCache = null;
     }
 
-    async init() {
-        await this.run('PRAGMA journal_mode = WAL');
-        await this.run('PRAGMA synchronous = NORMAL');
-        await this.run('PRAGMA busy_timeout = 10000');
-        await this.run('PRAGMA foreign_keys = ON');
-        await this.run('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, appliedAt INTEGER NOT NULL)');
-        const fs = require('fs');
-        const migrationDir = path.join(__dirname, 'migrations');
-        const files = fs.readdirSync(migrationDir).filter((name) => /^\d+_[a-z0-9_]+\.js$/i.test(name)).sort();
-        for (const filename of files) {
-            const version = Number(filename.split('_')[0]);
-            const applied = await this.get('SELECT version FROM schema_migrations WHERE version=?', [version]);
-            if (applied) continue;
-            const migration = require(path.join(migrationDir, filename));
-            await this.withTransaction(async () => {
-                await migration(this);
-                await this.run('INSERT INTO schema_migrations (version,appliedAt) VALUES (?,?)', [version, Date.now()]);
-            });
-        }
+    get dialect() {
+        return this.adapter.dialect;
     }
+
+    set sessionCache(cache) {
+        this._sessionCache = cache;
+        this.adapter.sessionCache = cache;
+    }
+
+    get sessionCache() {
+        return this._sessionCache;
+    }
+
+    init() {
+        return this.adapter.init();
+    }
+
     ensureColumn(table, column, definition) {
-        const allowedTables = new Set(['tasks', 'users', 'projects', 'updates', 'institutions']);
-        const allowedColumns = new Set(['createdBy', 'organizationId', 'verificationStatus', 'description', 'priority']);
-        const allowedDefs = new Set(['INTEGER', "TEXT NOT NULL DEFAULT 'unverified'", "TEXT DEFAULT ''", "TEXT DEFAULT 'normal'"]);
-        if (!allowedTables.has(table) || !allowedColumns.has(column) || !allowedDefs.has(definition)) {
-            return Promise.reject(new Error('Invalid schema migration'));
-        }
-        return this.all(`PRAGMA table_info(${table})`).then((columns) => {
-            const exists = columns.some((entry) => entry.name === column);
-            if (!exists) {
-                return this.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-            }
-            return null;
-        });
+        return this.adapter.ensureColumn(table, column, definition);
     }
 
     run(sql, params = []) {
-        if (this.sessionCache && typeof sql === 'string' && /sessions/i.test(sql)) {
-            if (/update\s+sessions/i.test(sql) || /delete\s+from\s+sessions/i.test(sql)) {
-                for (const p of params) {
-                    if (typeof p === 'string' && p.length === 64) {
-                        this.sessionCache.delete(p);
-                    } else if (typeof p === 'number') {
-                        this.sessionCache.invalidateUser(p);
-                    }
-                }
-            }
-        }
-        return new Promise((resolve, reject) => {
-            this.db.run(sql, params, function onRun(err) {
-                if (err) {
-                    reject(err);
-                    return;
-                }
-                resolve({ lastID: this.lastID, changes: this.changes });
-            });
-        });
+        return this.adapter.run(sql, params);
     }
 
     get(sql, params = []) {
-        return new Promise((resolve, reject) => {
-            this.db.get(sql, params, (err, row) => {
-                if (err) {
-                    reject(err);
-                    return;
-                }
-                resolve(row);
-            });
-        });
+        return this.adapter.get(sql, params);
     }
 
     all(sql, params = []) {
-        return new Promise((resolve, reject) => {
-            this.db.all(sql, params, (err, rows) => {
-                if (err) {
-                    reject(err);
-                    return;
-                }
-                resolve(rows);
-            });
-        });
+        return this.adapter.all(sql, params);
     }
 
     each(sql, params = [], onRow) {
-        return new Promise((resolve, reject) => {
-            let callbackError = null;
-            this.db.each(
-                sql,
-                params,
-                (err, row) => {
-                    if (callbackError) return;
-                    if (err) {
-                        callbackError = err;
-                        return;
-                    }
-                    try {
-                        onRow(row);
-                    } catch (syncErr) {
-                        callbackError = syncErr;
-                    }
-                },
-                (completeErr, count) => {
-                    if (callbackError) {
-                        reject(callbackError);
-                        return;
-                    }
-                    if (completeErr) {
-                        reject(completeErr);
-                        return;
-                    }
-                    resolve(count);
-                }
-            );
-        });
+        return this.adapter.each(sql, params, onRow);
     }
 
     async createSession(tokenHash, userId, expiresAt) {
@@ -165,25 +91,7 @@ class BackendData {
     }
 
     withTransaction(work) {
-        const execute = async () => {
-            await this.run('BEGIN IMMEDIATE TRANSACTION');
-            try {
-                const result = await work();
-                await this.run('COMMIT');
-                return result;
-            } catch (error) {
-                try {
-                    await this.run('ROLLBACK');
-                } catch (_rollbackError) {
-                    // Connection may already be rolled back after a failed statement.
-                }
-                throw error;
-            }
-        };
-
-        const current = this._txQueue.then(execute, execute);
-        this._txQueue = current.catch(() => {});
-        return current;
+        return this.adapter.withTransaction(work);
     }
 
     addUpdate(author, text, organizationId = null) {
@@ -196,16 +104,14 @@ class BackendData {
     }
 
     close() {
-        return new Promise((resolve, reject) => {
-            this.db.close((err) => {
-                if (err) {
-                    reject(err);
-                    return;
-                }
-                resolve();
-            });
-        });
+        return this.adapter.close();
     }
 }
 
-module.exports = { BackendData };
+module.exports = {
+    BackendData,
+    IDatabaseAdapter,
+    SqliteDatabaseAdapter,
+    PostgresDatabaseAdapter,
+    createDatabaseAdapter
+};

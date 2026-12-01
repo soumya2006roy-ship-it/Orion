@@ -152,6 +152,11 @@ const shutdown = async () => {
         serverInstance.close();
     }
     try {
+        if (serviceLayer && serviceLayer.sessionCache && typeof serviceLayer.sessionCache.close === 'function') {
+            await serviceLayer.sessionCache.close();
+        }
+    } catch (_e) {}
+    try {
         await dataLayer.close();
     } catch (_e) {}
     process.exit(0);

@@ -1,6 +1,6 @@
 import { store } from './data_store.js';
 import { Router } from './router.js';
-import { Views } from './views.js';
+import { Views, reconcileTaskList, bindTasksContainerDelegation } from './views.js';
 
 const app = document.getElementById('app');
 
@@ -964,60 +964,11 @@ const routes = {
                     });
                 });
 
-                document.querySelectorAll('.create-subtask-form').forEach((form) => {
-                    form.addEventListener('submit', async (event) => {
-                        event.preventDefault();
-                        const submit = form.querySelector('button[type="submit"]');
-                        submit.disabled = true;
-                        try {
-                            const fields = new FormData(form);
-                            await store.createSubtask(form.dataset.taskId, { title: fields.get('title'), assignedTo: fields.get('assignedTo') });
-                            toast.success('Subtask created');
-                            routes['#/dashboard']();
-                        } catch (error) {
-                            toast.error(error.message || 'Could not create subtask');
-                            submit.disabled = false;
-                        }
-                    });
-                });
-                document.querySelectorAll('.review-subtask-btn').forEach((button) => {
-                    button.addEventListener('click', async () => {
-                        button.disabled = true;
-                        try {
-                            const commentInput = window.prompt(button.dataset.action === 'approve' ? 'Optional approval note:' : 'Reason for returning this subtask:', '');
-                            if (commentInput === null) { button.disabled = false; return; }
-                            const comment = commentInput;
-                            await store.reviewSubtask(button.dataset.subtaskId, button.dataset.action, comment);
-                            toast.success(button.dataset.action === 'approve' ? 'Subtask approved' : 'Subtask returned');
-                            routes['#/dashboard']();
-                        } catch (error) { toast.error(error.message || 'Could not review subtask'); button.disabled = false; }
-                    });
-                });
-
                 // Edit Task Modal & Submission
                 const editTaskModal = document.getElementById('edit-task-modal');
                 const closeEditTaskBtn = document.getElementById('close-edit-task-modal-btn');
                 const editTaskForm = document.getElementById('edit-task-form');
                 const editTaskError = document.getElementById('edit-task-error');
-
-                document.querySelectorAll('.edit-task-btn').forEach(button => {
-                    button.addEventListener('click', () => {
-                        if (!editTaskModal) return;
-                        const ds = button.dataset;
-                        document.getElementById('edit-task-id').value = ds.taskId || '';
-                        document.getElementById('edit-task-title').value = ds.title || '';
-                        document.getElementById('edit-task-description').value = ds.description || '';
-                        document.getElementById('edit-task-status').value = ds.status || 'In Progress';
-                        document.getElementById('edit-task-priority').value = ds.priority || 'normal';
-                        document.getElementById('edit-task-deadline').value = ds.deadline || '';
-                        document.getElementById('edit-task-progress').value = ds.progress !== undefined ? ds.progress : '0';
-                        if (editTaskError) {
-                            editTaskError.textContent = '';
-                            editTaskError.style.display = 'none';
-                        }
-                        editTaskModal.style.display = 'flex';
-                    });
-                });
 
                 if (closeEditTaskBtn) {
                     closeEditTaskBtn.addEventListener('click', () => {
@@ -1130,28 +1081,6 @@ const routes = {
                     });
                 }
 
-                // Reassign Task Control
-                document.querySelectorAll('.reassign-task-select').forEach(select => {
-                    select.addEventListener('change', async () => {
-                        const taskId = select.dataset.taskId;
-                        const newAssigneeId = select.value;
-                        if (!taskId || !newAssigneeId) return;
-
-                        const prevIndex = select.selectedIndex;
-                        select.disabled = true;
-
-                        try {
-                            await store.reassignTask(taskId, newAssigneeId);
-                            toast.success('Task reassigned successfully');
-                            routes['#/dashboard']();
-                        } catch (error) {
-                            select.selectedIndex = 0;
-                            toast.error(error.message || 'Failed to reassign task');
-                            select.disabled = false;
-                        }
-                    });
-                });
-
                 // Delete Task Modal & Confirmation
                 const deleteModal = document.getElementById('delete-task-modal');
                 const closeDeleteBtn = document.getElementById('close-delete-task-modal-btn');
@@ -1159,19 +1088,6 @@ const routes = {
                 const confirmDeleteBtn = document.getElementById('confirm-delete-task-btn');
                 const deletePrompt = document.getElementById('delete-task-prompt');
                 let taskPendingDeletion = null;
-
-                document.querySelectorAll('.delete-task-btn').forEach(button => {
-                    button.addEventListener('click', () => {
-                        taskPendingDeletion = {
-                            id: button.dataset.taskId,
-                            title: button.dataset.title || 'this task'
-                        };
-                        if (deletePrompt) {
-                            deletePrompt.textContent = `Are you sure you want to delete task "${taskPendingDeletion.title}"? All associated subtasks and reports will be permanently removed.`;
-                        }
-                        if (deleteModal) deleteModal.style.display = 'flex';
-                    });
-                });
 
                 const hideDeleteModal = () => {
                     if (deleteModal) deleteModal.style.display = 'none';
@@ -1206,7 +1122,8 @@ const routes = {
                         }
                     });
                 }
-                // --- Pagination & Filtering for Tasks I've Assigned ---
+
+                // --- Pagination, Filtering & Single Event Delegation for Tasks I've Assigned ---
                 const searchInput = document.getElementById('task-search-input');
                 const statusFilter = document.getElementById('task-status-filter');
                 const loadMoreBtn = document.getElementById('load-more-tasks-btn');
@@ -1215,84 +1132,134 @@ const routes = {
 
                 let currentSearch = '';
                 let currentStatus = '';
+                let reloadSeq = 0;
                 let taskCursor = (data.allTasks && data.allTasks.length > 0)
                     ? data.allTasks[data.allTasks.length - 1].id
                     : null;
 
-                const bindTaskRowActions = (container) => {
-                    container.querySelectorAll('.edit-task-btn').forEach(button => {
-                        button.addEventListener('click', () => {
-                            const editTaskModal = document.getElementById('edit-task-modal');
-                            if (!editTaskModal) return;
-                            const ds = button.dataset;
-                            document.getElementById('edit-task-id').value = ds.taskId || '';
-                            document.getElementById('edit-task-title').value = ds.title || '';
-                            document.getElementById('edit-task-description').value = ds.description || '';
-                            document.getElementById('edit-task-status').value = ds.status || 'In Progress';
-                            document.getElementById('edit-task-priority').value = ds.priority || 'normal';
-                            document.getElementById('edit-task-deadline').value = ds.deadline || '';
-                            document.getElementById('edit-task-progress').value = ds.progress !== undefined ? ds.progress : '0';
-                            editTaskModal.style.display = 'flex';
-                        });
-                    });
-
-                    container.querySelectorAll('.reassign-task-select').forEach(select => {
-                        select.addEventListener('change', async (e) => {
-                            const taskId = select.dataset.taskId;
-                            const newAssigneeId = e.target.value;
-                            if (!taskId || !newAssigneeId) return;
-                            select.disabled = true;
-                            try {
-                                await store.reassignTask(taskId, newAssigneeId);
-                                toast.success('Task reassigned successfully');
-                                routes['#/dashboard']();
-                            } catch (err) {
-                                toast.error(err.message || 'Failed to reassign task');
-                                select.disabled = false;
+                bindTasksContainerDelegation(tasksContainer, {
+                    onEdit: (button) => {
+                        if (!editTaskModal) return;
+                        const ds = button.dataset;
+                        document.getElementById('edit-task-id').value = ds.taskId || '';
+                        document.getElementById('edit-task-title').value = ds.title || '';
+                        document.getElementById('edit-task-description').value = ds.description || '';
+                        document.getElementById('edit-task-status').value = ds.status || 'In Progress';
+                        document.getElementById('edit-task-priority').value = ds.priority || 'normal';
+                        document.getElementById('edit-task-deadline').value = ds.deadline || '';
+                        document.getElementById('edit-task-progress').value = ds.progress !== undefined ? ds.progress : '0';
+                        if (editTaskError) {
+                            editTaskError.textContent = '';
+                            editTaskError.style.display = 'none';
+                        }
+                        editTaskModal.style.display = 'flex';
+                    },
+                    onDelete: (button) => {
+                        taskPendingDeletion = {
+                            id: button.dataset.taskId,
+                            title: button.dataset.title || 'this task'
+                        };
+                        if (deletePrompt) {
+                            deletePrompt.textContent = `Are you sure you want to delete task "${taskPendingDeletion.title}"? All associated subtasks and reports will be permanently removed.`;
+                        }
+                        if (deleteModal) deleteModal.style.display = 'flex';
+                    },
+                    onReassign: async (select) => {
+                        const taskId = select.dataset.taskId;
+                        const newAssigneeId = select.value;
+                        if (!taskId || !newAssigneeId) return;
+                        select.disabled = true;
+                        try {
+                            await store.reassignTask(taskId, newAssigneeId);
+                            toast.success('Task reassigned successfully');
+                            await reloadTasks();
+                        } catch (err) {
+                            select.selectedIndex = 0;
+                            toast.error(err.message || 'Failed to reassign task');
+                        } finally {
+                            select.disabled = false;
+                        }
+                    },
+                    onCreateSubtask: async (form, event) => {
+                        event.preventDefault();
+                        const submit = form.querySelector('button[type="submit"]');
+                        if (submit) submit.disabled = true;
+                        try {
+                            const fields = new FormData(form);
+                            await store.createSubtask(form.dataset.taskId, {
+                                title: fields.get('title'),
+                                assignedTo: fields.get('assignedTo')
+                            });
+                            toast.success('Subtask created');
+                            await reloadTasks();
+                        } catch (error) {
+                            toast.error(error.message || 'Could not create subtask');
+                            if (submit) submit.disabled = false;
+                        }
+                    },
+                    onReviewSubtask: async (button) => {
+                        button.disabled = true;
+                        try {
+                            const commentInput = window.prompt(
+                                button.dataset.action === 'approve' ? 'Optional approval note:' : 'Reason for returning this subtask:',
+                                ''
+                            );
+                            if (commentInput === null) {
+                                button.disabled = false;
+                                return;
                             }
-                        });
-                    });
-
-                    container.querySelectorAll('.delete-task-btn').forEach(button => {
-                        button.addEventListener('click', () => {
-                            const deleteModal = document.getElementById('delete-task-modal');
-                            const deletePrompt = document.getElementById('delete-task-prompt');
-                            taskPendingDeletion = {
-                                id: button.dataset.taskId,
-                                title: button.dataset.title || 'this task'
-                            };
-                            if (deletePrompt) {
-                                deletePrompt.textContent = `Are you sure you want to delete task "${taskPendingDeletion.title}"? All associated subtasks and reports will be permanently removed.`;
-                            }
-                            if (deleteModal) deleteModal.style.display = 'flex';
-                        });
-                    });
-                };
+                            await store.reviewSubtask(button.dataset.subtaskId, button.dataset.action, commentInput);
+                            toast.success(button.dataset.action === 'approve' ? 'Subtask approved' : 'Subtask returned');
+                            routes['#/dashboard']();
+                        } catch (error) {
+                            toast.error(error.message || 'Could not review subtask');
+                            button.disabled = false;
+                        }
+                    }
+                });
 
                 const reloadTasks = async () => {
                     if (!tasksContainer) return;
-                    tasksContainer.innerHTML = '<div class="skeleton skeleton-card" style="height: 60px; margin-bottom: 0.5rem;"></div><div class="skeleton skeleton-card" style="height: 60px;"></div>';
+                    const seq = ++reloadSeq;
+                    tasksContainer.setAttribute('aria-busy', 'true');
+                    tasksContainer.style.opacity = '0.75';
                     try {
                         const res = await store.getTasks({
                             search: currentSearch,
                             status: currentStatus,
                             limit: 20
                         });
+                        if (seq !== reloadSeq) return;
                         const tasks = res.data || [];
                         taskCursor = res.pageInfo && res.pageInfo.nextCursor ? res.pageInfo.nextCursor : null;
 
-                        if (tasks.length === 0) {
-                            tasksContainer.innerHTML = '<p style="color: var(--text-muted);" class="no-tasks-msg">No tasks found matching your filter.</p>';
-                        } else {
-                            tasksContainer.innerHTML = tasks.map(t => Views.renderTaskRow(t, data.workers || [])).join('');
-                            bindTaskRowActions(tasksContainer);
+                        const prevScrollX = window.scrollX || 0;
+                        const prevScrollY = window.scrollY || 0;
+                        const searchWasFocused = searchInput && document.activeElement === searchInput;
+
+                        reconcileTaskList(tasksContainer, tasks, data.workers || [], {
+                            append: false,
+                            emptyMessage: 'No tasks found matching your filter.'
+                        });
+
+                        if (searchWasFocused && document.activeElement !== searchInput) {
+                            searchInput.focus({ preventScroll: true });
                         }
+                        if (Math.abs((window.scrollY || 0) - prevScrollY) > 2) {
+                            window.scrollTo(prevScrollX, prevScrollY);
+                        }
+
                         if (countBadge) countBadge.textContent = `${tasks.length} loaded`;
                         if (loadMoreBtn) {
                             loadMoreBtn.style.display = (res.pageInfo && res.pageInfo.hasMore) ? 'inline-block' : 'none';
                         }
                     } catch (err) {
                         toast.error('Failed to filter tasks: ' + err.message);
+                    } finally {
+                        if (seq === reloadSeq) {
+                            tasksContainer.removeAttribute('aria-busy');
+                            tasksContainer.style.opacity = '';
+                        }
                     }
                 };
 
@@ -1329,12 +1296,7 @@ const routes = {
                             const newTasks = res.data || [];
                             taskCursor = res.pageInfo && res.pageInfo.nextCursor ? res.pageInfo.nextCursor : null;
                             if (newTasks.length > 0) {
-                                const tempDiv = document.createElement('div');
-                                tempDiv.innerHTML = newTasks.map(t => Views.renderTaskRow(t, data.workers || [])).join('');
-                                bindTaskRowActions(tempDiv);
-                                while (tempDiv.firstChild) {
-                                    tasksContainer.appendChild(tempDiv.firstChild);
-                                }
+                                reconcileTaskList(tasksContainer, newTasks, data.workers || [], { append: true });
                                 const totalLoaded = tasksContainer.querySelectorAll('.task-row-3d').length;
                                 if (countBadge) countBadge.textContent = `${totalLoaded} loaded`;
                             }

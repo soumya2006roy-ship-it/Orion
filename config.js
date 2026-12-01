@@ -60,8 +60,8 @@ function createConfig(env = process.env) {
         else throw new Error('TRUST_PROXY must be a hop count from 0 to 5, loopback, linklocal, uniquelocal, or trusted CIDRs.');
     }
 
-    if (isProduction && !String(env.ORION_DB_PATH || '').trim()) {
-        throw new Error('ORION_DB_PATH is required in production.');
+    if (isProduction && !String(env.ORION_DB_PATH || '').trim() && !String(env.DATABASE_URL || '').trim()) {
+        throw new Error('ORION_DB_PATH or DATABASE_URL is required in production.');
     }
     const databasePath = path.resolve(APP_DIR, env.ORION_DB_PATH || 'orion.db');
 

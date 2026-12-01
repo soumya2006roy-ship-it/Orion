@@ -12,6 +12,7 @@ const {
 const { logError } = require('./logger');
 const { ExportService, escapeCsvCell, formatCsvRow } = require('./services/export_service');
 const { SchemesService } = require('./services/schemes_service');
+const { ICache, InMemorySessionCache, RedisSessionCache, createSessionCache } = require('./cache');
 
 const USER_PUBLIC_FIELDS = 'id, username, name, role, organizationId';
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -20,76 +21,6 @@ const ALLOWED_PROJECT_STATUSES = Object.freeze(['In Planning', 'In Progress', 'C
 
 function sessionHash(token) {
     return crypto.createHash('sha256').update(String(token)).digest('hex');
-}
-
-class SessionCache {
-    constructor(maxEntries = 2000, ttlMs = 45000) {
-        this.maxEntries = maxEntries;
-        this.ttlMs = ttlMs;
-        this.cache = new Map();
-        this.hits = 0;
-        this.misses = 0;
-    }
-
-    get(tokenHash) {
-        if (!tokenHash) return null;
-        const entry = this.cache.get(tokenHash);
-        if (!entry) {
-            this.misses++;
-            return null;
-        }
-        const now = Date.now();
-        if (entry.expiresAt <= now || (now - entry.cachedAt) > this.ttlMs) {
-            this.cache.delete(tokenHash);
-            this.misses++;
-            return null;
-        }
-        // Refresh LRU order
-        this.cache.delete(tokenHash);
-        this.cache.set(tokenHash, entry);
-        this.hits++;
-        return entry.userId;
-    }
-
-    set(tokenHash, userId, expiresAt) {
-        if (!tokenHash) return;
-        if (this.cache.size >= this.maxEntries) {
-            const oldestKey = this.cache.keys().next().value;
-            if (oldestKey !== undefined) {
-                this.cache.delete(oldestKey);
-            }
-        }
-        this.cache.set(tokenHash, {
-            userId: Number(userId),
-            expiresAt: Number(expiresAt),
-            cachedAt: Date.now()
-        });
-    }
-
-    delete(tokenHash) {
-        if (!tokenHash) return;
-        this.cache.delete(tokenHash);
-    }
-
-    invalidateUser(userId) {
-        if (!userId) return;
-        const targetId = Number(userId);
-        for (const [key, entry] of this.cache.entries()) {
-            if (entry.userId === targetId) {
-                this.cache.delete(key);
-            }
-        }
-    }
-
-    clear() {
-        this.cache.clear();
-        this.hits = 0;
-        this.misses = 0;
-    }
-
-    size() {
-        return this.cache.size;
-    }
 }
 
 class ApiError extends Error {
@@ -108,7 +39,9 @@ class BackendServices {
         this.ApiError = ApiError;
         this.exportService = new ExportService(this.data, this);
         this.schemesService = new SchemesService(this.data, this);
-        this.sessionCache = this.data && this.data.sessionCache ? this.data.sessionCache : new SessionCache(2000, 45000);
+        this.sessionCache = this.data && this.data.sessionCache
+            ? this.data.sessionCache
+            : createSessionCache({ maxEntries: 2000, ttlMs: 45000 });
         if (this.data) this.data.sessionCache = this.sessionCache;
     }
 
@@ -118,38 +51,38 @@ class BackendServices {
         const expiresAt = Date.now() + SESSION_TTL_MS;
         await this.data.deleteExpiredSessions();
         await this.data.createSession(hash, Number(userId), expiresAt);
-        this.sessionCache.set(hash, Number(userId), expiresAt);
+        await this.sessionCache.set(hash, Number(userId), expiresAt);
         return token;
     }
 
     async getUserIdByToken(token) {
         if (!token) return null;
         const hash = sessionHash(token);
-        const cached = this.sessionCache.get(hash);
+        const cached = await this.sessionCache.get(hash);
         if (cached !== null) {
             return cached;
         }
         const session = await this.data.getSession(hash);
         if (!session) return null;
         if (session.expiresAt <= Date.now()) {
-            this.sessionCache.delete(hash);
+            await this.sessionCache.delete(hash);
             await this.data.deleteSession(hash);
             return null;
         }
-        this.sessionCache.set(hash, session.userId, session.expiresAt);
+        await this.sessionCache.set(hash, session.userId, session.expiresAt);
         return session.userId;
     }
 
     async destroySession(token) {
         if (token) {
             const hash = sessionHash(token);
-            this.sessionCache.delete(hash);
+            await this.sessionCache.delete(hash);
             await this.data.deleteSession(hash);
         }
     }
 
     async clearSessionsForUser(userId) {
-        this.sessionCache.invalidateUser(userId);
+        await this.sessionCache.invalidateUser(userId);
         await this.data.deleteSessionsForUser(Number(userId));
     }
 
@@ -1249,7 +1182,7 @@ class BackendServices {
                         "INSERT INTO organization_memberships (userId, organizationId, role, createdAt) VALUES (?, ?, 'admin', ?) ON CONFLICT(userId, organizationId) DO UPDATE SET role = 'admin'",
                         [creatorId, institutionId, Date.now()]
                     );
-                    this.sessionCache.invalidateUser(creatorId);
+                    await this.sessionCache.invalidateUser(creatorId);
                 }
             }
 
@@ -1330,7 +1263,7 @@ class BackendServices {
         if (!['approve', 'reject', 'more_information_required'].includes(action)) throw new ApiError(400, 'Choose approve, reject, or request more information.');
         const comment = String(reviewComment || '').trim().slice(0, 1000);
         return this.data.withTransaction(async () => {
-            const application = await this.data.get('SELECT * FROM organization_applications WHERE id = ?', [applicationId]);
+            const application = await this.data.get('SELECT * FROM organization_applications WHERE id = ? /* FOR_UPDATE */', [applicationId]);
             if (!application) throw new ApiError(404, 'Application not found.');
             if (application.status === 'approved' || application.status === 'rejected') throw new ApiError(409, 'This application has already been decided.');
             let institutionId = application.institutionId;
@@ -1348,7 +1281,7 @@ class BackendServices {
                 }
                 await this.data.run('UPDATE users SET role = \'manager\', organizationId = ? WHERE id = ?', [institutionId, application.applicantId]);
                 await this.data.run("INSERT INTO organization_memberships (userId,organizationId,role,createdAt) VALUES (?,?,'admin',?) ON CONFLICT(userId,organizationId) DO UPDATE SET role='admin'", [application.applicantId, institutionId, Date.now()]);
-                this.sessionCache.invalidateUser(application.applicantId);
+                await this.sessionCache.invalidateUser(application.applicantId);
             }
             const status = action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'more_information_required';
             await this.data.run('UPDATE organization_applications SET status=?, reviewedBy=?, reviewComment=?, reviewedAt=?, institutionId=? WHERE id=?', [status, reviewerId, comment, Date.now(), institutionId, applicationId]);
@@ -1376,7 +1309,7 @@ class BackendServices {
 
     async revokeOrganizationInvite(requesterId, inviteId) {
         return this.data.withTransaction(async () => {
-            const invite = await this.data.get('SELECT * FROM organization_invites WHERE id=?', [inviteId]);
+            const invite = await this.data.get('SELECT * FROM organization_invites WHERE id=? /* FOR_UPDATE */', [inviteId]);
             if (!invite) throw new ApiError(404, 'Invite not found.');
             if (!(await this.isOrganizationAdmin(requesterId, invite.organizationId))) throw new ApiError(403, 'Organization administrator access required.');
             if (invite.revokedAt) return { success: true, alreadyRevoked: true };
@@ -1391,11 +1324,11 @@ class BackendServices {
         if (!/^[A-Za-z0-9_-]{24,100}$/.test(code)) throw new ApiError(400, 'Enter a valid invite code.');
         const codeHash = crypto.createHash('sha256').update(code).digest('hex');
         return this.data.withTransaction(async () => {
-            const user = await this.data.get('SELECT id, name, organizationId FROM users WHERE id = ?', [userId]);
+            const user = await this.data.get('SELECT id, name, organizationId FROM users WHERE id = ? /* FOR_UPDATE */', [userId]);
             if (!user) throw new ApiError(404, 'User not found.');
-            const currentMembership = await this.data.get('SELECT organizationId FROM organization_memberships WHERE userId = ?', [userId]);
+            const currentMembership = await this.data.get('SELECT organizationId FROM organization_memberships WHERE userId = ? /* FOR_UPDATE */', [userId]);
             if (user.organizationId || currentMembership) throw new ApiError(409, 'You already belong to an organization.');
-            const invite = await this.data.get('SELECT * FROM organization_invites WHERE codeHash = ?', [codeHash]);
+            const invite = await this.data.get('SELECT * FROM organization_invites WHERE codeHash = ? /* FOR_UPDATE */', [codeHash]);
             if (!invite || invite.revokedAt || Number(invite.expiresAt) <= Date.now() || Number(invite.usedCount) >= Number(invite.maxUses)) throw new ApiError(400, 'This invite code is invalid, expired, revoked, or already used.');
             const organization = await this.data.get("SELECT id,name FROM institutions WHERE id=? AND verificationStatus='approved'", [invite.organizationId]);
             if (!organization) throw new ApiError(400, 'This organization is not currently verified.');
@@ -1403,7 +1336,7 @@ class BackendServices {
             await this.data.run('UPDATE users SET organizationId = ? WHERE id = ?', [invite.organizationId, userId]);
             await this.data.run("INSERT INTO organization_memberships (userId,organizationId,role,createdAt) VALUES (?,?,'member',?)", [userId, invite.organizationId, Date.now()]);
             await this.data.run("INSERT INTO organization_invite_events (inviteId,actorId,event,createdAt) VALUES (?,?,'redeemed',?)", [invite.id, userId, Date.now()]);
-            this.sessionCache.invalidateUser(userId);
+            await this.sessionCache.invalidateUser(userId);
             this.data.addUpdate(user.name || 'Member', `Joined ${organization.name}`, invite.organizationId);
             return { success: true, organization };
         });
@@ -1450,7 +1383,7 @@ class BackendServices {
     async reviewSubtask(subtaskId, reviewerId, action, reviewComment = '') {
         if (!['approve','reject'].includes(action)) throw new ApiError(400, 'Choose approve or reject.');
         return this.data.withTransaction(async () => {
-            const subtask = await this.data.get('SELECT s.*,t.createdBy AS taskCreator,t.projectId,p.organizationId FROM subtasks s JOIN tasks t ON t.id=s.parentTaskId JOIN projects p ON p.id=t.projectId WHERE s.id=?', [subtaskId]);
+            const subtask = await this.data.get('SELECT s.*,t.createdBy AS taskCreator,t.projectId,p.organizationId FROM subtasks s JOIN tasks t ON t.id=s.parentTaskId JOIN projects p ON p.id=t.projectId WHERE s.id=? /* FOR_UPDATE_OF:s */', [subtaskId]);
             if (!subtask) throw new ApiError(404, 'Subtask not found.');
             if (subtask.status !== 'submitted') throw new ApiError(409, 'This subtask is not awaiting review.');
             const manager = await this.data.get('SELECT role,organizationId FROM users WHERE id=?', [reviewerId]);
@@ -1574,7 +1507,7 @@ class BackendServices {
         }
 
         return this.data.withTransaction(async () => {
-            const report = await this.data.get('SELECT * FROM task_reports WHERE id = ?', [reportId]);
+            const report = await this.data.get('SELECT * FROM task_reports WHERE id = ? /* FOR_UPDATE */', [reportId]);
             if (!report) {
                 throw new ApiError(404, 'Report not found');
             }
