@@ -30,12 +30,12 @@ app.use(helmet({
     contentSecurityPolicy: {
         directives: {
             defaultSrc: ["'self'"],
-            scriptSrc: ["'self'"],
+            scriptSrc: ["'self'", "'unsafe-inline'"],
             scriptSrcAttr: ["'none'"],
             styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
             fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
             imgSrc: ["'self'", 'data:', 'blob:'],
-            connectSrc: ["'self'", ...config.corsOrigins, ...(!config.isProduction ? ['http://localhost:3000', 'http://127.0.0.1:3000'] : [])],
+            connectSrc: ["'self'", 'https://vercel.live', 'https://*.vercel-insights.com', ...config.corsOrigins, ...(!config.isProduction ? ['http://localhost:3000', 'http://127.0.0.1:3000'] : [])],
             objectSrc: ["'none'"],
             baseUri: ["'self'"],
             frameAncestors: ["'none'"]
