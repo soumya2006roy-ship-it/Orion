@@ -111,13 +111,37 @@ ORION loads `.env` automatically during local development. In production (`NODE_
 | `PORT` | HTTP server listening port | `3000` | Optional |
 | `TRUST_PROXY` | Reverse proxy trust configuration (`loopback`, `linklocal`, hop count 0-5, or CIDR) | `false` | Required behind reverse proxy / ALB |
 | `ORION_DB_PATH` | Path to SQLite database file | `./orion.db` | Optional |
+| `DATABASE_URL` | PostgreSQL connection string; selects the PostgreSQL adapter when set | None | **Required for Vercel production** |
+| `PG_POOL_MAX` | Maximum PostgreSQL connections per running instance | `20` | Optional; keep low for serverless deployments |
+| `REDIS_URL` | Optional Redis URL for shared session-cache invalidation across instances | None (in-memory cache) | Optional |
 | `SESSION_SECRET` | Secret key used for signing session cookies | Generated per-install | **Required in production** (≥ 32 chars) |
 | `ENABLE_DEMO_ACCOUNTS` | Enables demo seed accounts and quick-login cards | `true` in dev, `false` in prod | Optional |
 | `GEMINI_API_KEY` | Google Gemini API Key for AI Assistant | `None` (uses local fallback) | Optional |
 | `GEMINI_MODEL` | Gemini model identifier | `gemini-2.0-flash` | Optional |
-| `CORS_ORIGINS` | Comma-separated HTTPS origins allowed for CORS | `""` (Same-origin only) | Required if frontend is separate |
+| `CORS_ORIGINS` | Comma-separated HTTPS origins allowed for CORS | `""` (Same-origin only) | **Required in production** |
 | `APP_BASE_URL` | Base public URL for password reset links | `http://localhost:3000` | Required in production |
 | `SMTP_*` | SMTP configuration for email delivery | Null mailer in dev | Required in production |
+
+### Deploying on Vercel
+
+The Express application entry point is `server.js`. [Vercel detects Express apps](https://vercel.com/docs/frameworks/backend/express) directly, so a separate `vercel.json` or `api/` wrapper is not needed. Use the repository root as the project root and leave the build and output directory settings empty; Vercel installs dependencies from `package-lock.json` and runs the Express app. The project requires Node.js 20.17 or newer.
+
+Create a managed PostgreSQL database before the first production request. Add these variables in Vercel under **Project Settings → Environment Variables** for Production (and Preview if you want preview deployments to work):
+
+| Variable | Value |
+| --- | --- |
+| `NODE_ENV` | `production` |
+| `DATABASE_URL` | PostgreSQL connection string from your database provider. The app selects PostgreSQL automatically when this is set. |
+| `PG_POOL_MAX` | `2` or another small value appropriate for your database plan and instance count. |
+| `SESSION_SECRET` | A unique random secret of at least 32 characters. |
+| `APP_BASE_URL` | Your deployed HTTPS origin, such as `https://your-project.vercel.app`. |
+| `CORS_ORIGINS` | The exact HTTPS origin for the deployed app, such as `https://your-project.vercel.app` (no trailing slash). |
+| `TRUST_PROXY` | `1`, so Express resolves the client IP from Vercel's forwarded request headers for IP-based rate limits. |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Credentials and sender address for a working SMTP provider; production startup requires these values. |
+
+Set `GEMINI_API_KEY` only if you want the live AI assistant, and `REDIS_URL` only if you need a Redis-backed shared session cache. Without Redis the application uses its in-memory cache. `ORION_DB_PATH` is for SQLite and should not be used as the production database on Vercel because function storage is not a durable database. The PostgreSQL adapter initializes its schema when the app starts. After setting variables, redeploy so the deployment receives them.
+
+The initial platform administrator must be created against the production database. Use a protected one-off environment with the same `DATABASE_URL` and run `npm run bootstrap-admin`; do not use the local SQLite database for this step.
 
 ---
 

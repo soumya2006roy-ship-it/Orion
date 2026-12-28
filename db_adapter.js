@@ -3,7 +3,6 @@
 const fs = require('fs');
 const path = require('path');
 const { AsyncLocalStorage } = require('async_hooks');
-const sqlite3 = require('sqlite3').verbose();
 const { logError } = require('./logger');
 
 const TABLES_WITH_ID = new Set([
@@ -223,6 +222,10 @@ class IDatabaseAdapter {
 class SqliteDatabaseAdapter extends IDatabaseAdapter {
     constructor(options = {}) {
         super();
+        // Load the native SQLite driver only when SQLite is selected. Production
+        // PostgreSQL deployments (including serverless builds) do not need its
+        // install-time native binary.
+        const sqlite3 = require('sqlite3').verbose();
         const dbPath = options.databasePath
             || (process.env.ORION_DB_PATH ? path.resolve(process.env.ORION_DB_PATH) : path.join(__dirname, 'orion.db'));
         this.dbPath = dbPath;

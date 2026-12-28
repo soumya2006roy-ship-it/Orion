@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Government Productivity Tool Backend",
   "main": "server.js",
+  "engines": {
+    "node": ">=20.17.0"
+  },
   "scripts": {
     "start": "node server.js",
     "bootstrap-admin": "node bootstrap_admin.js",
