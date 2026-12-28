@@ -94,7 +94,7 @@ app.get(['/', '/index.html'], (_req, res) => {
     res.sendFile(path.join(__dirname, 'index.html'));
 });
 
-app.use('/public/vendor', express.static(path.join(__dirname, 'public', 'vendor'), {
+app.use('/vendor', express.static(path.join(__dirname, 'public', 'vendor'), {
     dotfiles: 'deny',
     index: false,
     maxAge: '1h',

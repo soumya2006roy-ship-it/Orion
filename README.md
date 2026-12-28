@@ -124,7 +124,7 @@ ORION loads `.env` automatically during local development. In production (`NODE_
 
 ### Deploying on Vercel
 
-The Express application entry point is `server.js`. [Vercel detects Express apps](https://vercel.com/docs/frameworks/backend/express) directly, so a separate `vercel.json` or `api/` wrapper is not needed. Use the repository root as the project root and leave the build and output directory settings empty; Vercel installs dependencies from `package-lock.json` and runs the Express app. The project requires Node.js 20.17 or newer.
+The Express application entry point is `server.js`. [Vercel detects Express apps](https://vercel.com/docs/frameworks/backend/express) directly, so a separate `vercel.json` or `api/` wrapper is not needed. Use the repository root as the project root and leave the output directory setting empty. The `build` script copies the frontend files into `public/`, which Vercel serves as static assets, while Vercel runs the Express app for API requests. The project requires Node.js 20.17 or newer.
 
 Create a managed PostgreSQL database before the first production request. Add these variables in Vercel under **Project Settings → Environment Variables** for Production (and Preview if you want preview deployments to work):
 

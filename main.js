@@ -195,7 +195,7 @@ async function initLanding3D() {
         let THREE = window.THREE;
         if (!THREE) {
             try {
-                THREE = await loadScript('/public/vendor/three.min.js');
+                THREE = await loadScript('/vendor/three.min.js');
             } catch (_localErr) {
                 THREE = null;
             }
